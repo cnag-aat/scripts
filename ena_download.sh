@@ -8,7 +8,14 @@ usage() {
     echo "  --info                Show available data without downloading"
     echo "  --urls                Output download URLs only (properly escaped)"
     echo "  --strategy <list>     Download only specified library strategies (comma-separated)"
+    echo "  --platform <list>     Download only specified instrument platforms (comma-separated)."
+    echo "                        Aliases: ont/nanopore -> OXFORD_NANOPORE, hifi/pacbio -> PACBIO_SMRT,"
+    echo "                        illumina -> ILLUMINA; other values are matched as given (case-insensitive)."
+    echo "                        Note: ENA does not distinguish PacBio HiFi from CLR; both are PACBIO_SMRT."
+    echo "  --run <list>          Download only specified run accessions (comma-separated, e.g. ERR123,ERR456)"
     echo "  -j, --jobs <N>        Download N files in parallel (default: 4)"
+    echo ""
+    echo "Filters combine: a run is downloaded only if it matches every filter given."
     echo ""
     echo "Examples:"
     echo "  $0 PRJEB91173 --info"
@@ -18,8 +25,41 @@ usage() {
     echo "  $0 PRJEB91173 --strategy 'WGS,RNA-Seq'"
     echo "  $0 PRJEB91173 --strategy 'Hi-C' --info"
     echo "  $0 PRJEB91173 --jobs 8"
+    echo "  $0 PRJEB91173 --platform ont"
+    echo "  $0 PRJEB91173 --platform hifi --strategy WGS --info"
+    echo "  $0 PRJEB91173 --run ERR14233373"
     echo ""
     exit 1
+}
+
+# Turn a comma-separated list into a compact JSON array of trimmed strings.
+# Usage: list_to_json <list> [upper]   (upper: also upper-case each item)
+list_to_json() {
+    local item out=()
+    IFS=',' read -ra items <<< "$1"
+    for item in "${items[@]}"; do
+        item=$(echo "$item" | xargs)  # trim whitespace
+        [ -z "$item" ] && continue
+        [ "$2" = upper ] && item=$(echo "$item" | tr '[:lower:]' '[:upper:]')
+        out+=("$item")
+    done
+    printf '%s\n' "${out[@]}" | jq -R . | jq -s -c .
+}
+
+# Map friendly platform names to ENA instrument_platform values.
+normalize_platforms() {
+    local item out=()
+    IFS=',' read -ra items <<< "$1"
+    for item in "${items[@]}"; do
+        item=$(echo "$item" | xargs | tr '[:upper:]' '[:lower:]')
+        case "$item" in
+            "") continue ;;
+            ont|nanopore|oxford_nanopore) out+=(OXFORD_NANOPORE) ;;
+            hifi|pacbio|pacbio_smrt|pb) out+=(PACBIO_SMRT) ;;
+            *) out+=("$(echo "$item" | tr '[:lower:]' '[:upper:]')") ;;
+        esac
+    done
+    (IFS=','; echo "${out[*]}")
 }
 
 # Function to URL encode a string
@@ -172,6 +212,8 @@ shift
 INFO_ONLY=false
 URLS_ONLY=false
 STRATEGY_FILTER=""
+PLATFORM_FILTER=""
+RUN_FILTER=""
 JOBS=4
 
 while [[ $# -gt 0 ]]; do
@@ -186,6 +228,16 @@ while [[ $# -gt 0 ]]; do
             ;;
         --strategy)
             STRATEGY_FILTER="$2"
+            shift 2
+            ;;
+        --platform)
+            [ -z "$2" ] && { echo "Error: --platform needs a value"; usage; }
+            PLATFORM_FILTER=$(normalize_platforms "$2")
+            shift 2
+            ;;
+        --run)
+            [ -z "$2" ] && { echo "Error: --run needs a value"; usage; }
+            RUN_FILTER="$2"
             shift 2
             ;;
         -j|--jobs)
@@ -222,23 +274,41 @@ fi
 echo "Metadata downloaded successfully" >&2
 echo "" >&2
 
-# Build jq filter for strategy selection
+# Build one jq select() from all filters (strategy, platform, run). Each
+# list is embedded as a JSON array literal, so values are safely quoted.
+JQ_CONDS=()
 if [ -n "$STRATEGY_FILTER" ]; then
-    # Convert comma-separated list to jq array syntax
-    IFS=',' read -ra STRATEGIES <<< "$STRATEGY_FILTER"
-    JQ_FILTER='['
-    for i in "${!STRATEGIES[@]}"; do
-        strategy=$(echo "${STRATEGIES[$i]}" | xargs) # trim whitespace
-        if [ $i -gt 0 ]; then
-            JQ_FILTER+=','
-        fi
-        JQ_FILTER+="\"$strategy\""
+    JQ_CONDS+=("(.library_strategy | IN($(list_to_json "$STRATEGY_FILTER")[]))")
+fi
+if [ -n "$PLATFORM_FILTER" ]; then
+    JQ_CONDS+=("(.instrument_platform | IN($(list_to_json "$PLATFORM_FILTER")[]))")
+fi
+if [ -n "$RUN_FILTER" ]; then
+    RUN_JSON=$(list_to_json "$RUN_FILTER" upper)
+    JQ_CONDS+=("(.run_accession | IN(${RUN_JSON}[]))")
+    # Warn about requested runs that are not in this project
+    MISSING_RUNS=$(jq -r --argjson want "$RUN_JSON" \
+        '[.[].run_accession] as $have | $want[] | select(IN($have[]) | not)' "$METADATA_FILE")
+    for r in $MISSING_RUNS; do
+        echo "⚠ Run $r not found in $PROJECT_ID" >&2
     done
-    JQ_FILTER+=']'
-    
-    JQ_SELECT="select(.library_strategy as \$s | $JQ_FILTER | index(\$s))"
+fi
+if [ ${#JQ_CONDS[@]} -gt 0 ]; then
+    JQ_SELECT="select(${JQ_CONDS[0]}"
+    for cond in "${JQ_CONDS[@]:1}"; do
+        JQ_SELECT+=" and $cond"
+    done
+    JQ_SELECT+=")"
 else
     JQ_SELECT="."
+fi
+FILTER_DESC="strategy=${STRATEGY_FILTER:-any} platform=${PLATFORM_FILTER:-any} run=${RUN_FILTER:-any}"
+
+SELECTED_RUNS=$(jq "[.[] | $JQ_SELECT] | length" "$METADATA_FILE")
+if [ "$SELECTED_RUNS" -eq 0 ]; then
+    echo "Error: no runs match the filters ($FILTER_DESC)" >&2
+    echo "Platforms in this project: $(jq -r '[.[].instrument_platform] | unique | join(", ")' "$METADATA_FILE")" >&2
+    exit 1
 fi
 
 # If URLs only, output just the URLs and exit
@@ -313,22 +383,20 @@ if [ "$INFO_ONLY" = true ]; then
     echo ""
     echo "=========================================="
     
-    if [ -n "$STRATEGY_FILTER" ]; then
+    if [ "$JQ_SELECT" != "." ]; then
         echo ""
-        echo "FILTERED BY STRATEGY: $STRATEGY_FILTER"
+        echo "SELECTED BY FILTERS ($FILTER_DESC): $SELECTED_RUNS runs"
         echo "=========================================="
-        IFS=',' read -ra STRATEGIES <<< "$STRATEGY_FILTER"
-        for strategy in "${STRATEGIES[@]}"; do
-            strategy=$(echo "$strategy" | xargs) # trim whitespace
-            COUNT=$(jq -r --arg strat "$strategy" '[.[] | select(.library_strategy == $strat)] | length' "$METADATA_FILE")
-            echo "  $strategy: $COUNT runs"
-        done
+        echo "Platform | Strategy | Sample | Run | Bases"
+        jq -r "[.[] | $JQ_SELECT] | sort_by(.instrument_platform, .library_strategy, .run_accession) | .[] |
+               [.instrument_platform, .library_strategy, .sample_accession, .run_accession, (.base_count // \"\" | tostring)] |
+               join(\"|\")" "$METADATA_FILE" | column -t -s '|'
     fi
     
     exit 0
 fi
 
-echo "Filtering for library strategies: $STRATEGY_FILTER" >&2
+echo "Selected $SELECTED_RUNS run(s) ($FILTER_DESC)" >&2
 echo "" >&2
 
 # Settings and functions the parallel workers (bash -c under xargs) need
