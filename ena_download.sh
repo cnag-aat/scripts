@@ -400,12 +400,10 @@ echo "Selected $SELECTED_RUNS run(s) ($FILTER_DESC)" >&2
 echo "" >&2
 
 # Settings and functions the parallel workers (bash -c under xargs) need
-if [ "$JOBS" -eq 1 ] && [ -t 1 ]; then
-    WGET_PROGRESS="bar"
-else
-    # One line per 32 MB: readable in batch logs and when jobs interleave
-    WGET_PROGRESS="dot:giga"
-fi
+# wget's output always goes through the awk prefixer in process_file_logged,
+# so it never sees a TTY: --progress=bar would silently fall back to plain
+# "dot" (one line per 50 KB). dot:giga prints one line per 32 MB.
+WGET_PROGRESS="dot:giga"
 export DOWNLOAD_ROUNDS TRIES_PER_PROTOCOL WGET_PROGRESS
 export -f urlencode download_file process_file process_file_logged
 
