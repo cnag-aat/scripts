@@ -17,12 +17,14 @@ Classification outputs (scaffolds >= --min-chr-size):
   <prefix>.karyogram.strict.png        — graphic, strict classification
   <prefix>.karyogram.loose.png         — graphic, loose classification (orange = loose-only)
   <prefix>.internal.tsv                — interstitial telomeric runs (--internal)
+  <prefix>.gaps.bed                    — assembly gaps, N runs >= --min-gap (--gaps)
 
 Karyogram: blue = telomere in the terminal window, orange = within --terminal-bp
 only (loose plot), grey = no signal; pale -> dark = score near threshold -> 1000.
 Colours are Okabe-Ito (colour-blind safe).  Tips are drawn outside the sequence
 coordinates.  --internal adds interstitial runs to the loose plot; --repeat-bands
-stripes chromosomes by repeat density (soft-mask, or --repeats-bed).
+stripes chromosomes by repeat density (soft-mask, or --repeats-bed); --gaps
+marks assembly gaps as black lines.
 
 Scores are normalised 0-1000 where 1000 = window 100% filled with the motif.
 Track names follow PretextGraph convention (5/3 keyboard shortcuts).
@@ -33,6 +35,7 @@ Usage:
       [--min-chr-size 5000000] [--score-threshold 100] [--terminal-bp 100000]
       [-o prefix] [--threads N] [--no-hits] [--no-karyogram]
       [--internal [--internal-threshold N]] [--repeat-bands] [--repeats-bed BED]
+      [--gaps [--min-gap N]]
 
   python telo_scan.py -i assembly.fasta --discover      # suggest a motif
 
@@ -416,6 +419,7 @@ _REPEAT_GRAYS = ["#E6E6E6", "#D6D6D6", "#C7C7C7", "#B7B7B7", "#A8A8A8"]
 # Interstitial line thickness (px) by amount of telomeric sequence in the run
 _INTERNAL_TIERS = [(10_000, 9.0, "≥ 10 kb"), (2_000, 5.0, "2–10 kb"), (0, 2.5, "< 2 kb")]
 
+_GAP_PX = 2.5             # assembly-gap line height
 _TIP_PX = 9.0             # telomere tip height, drawn outside 0..length
 _BAND_PX = 2.5            # target height of one repeat-density stripe
 
@@ -476,7 +480,7 @@ def _percentile(vals, q):
 
 
 def draw_karyogram(path, results, mode, title, threshold, terminal_bp,
-                   window, show_internal=False, repeat_label=None):
+                   window, show_internal=False, repeat_label=None, gap_min=None):
     """
     Karyogram, longest -> shortest (autosomes, then sex chromosomes).
 
@@ -608,6 +612,24 @@ def draw_karyogram(path, results, mode, title, threshold, terminal_bp,
                     linewidth=0.5, zorder=3.5))
                 p.set_clip_path(clip)
 
+        if gap_min is not None:
+            # merge gaps closer than one line height so dense regions stay clean
+            gmin = _GAP_PX / mb_px
+            merged = []
+            for gs, ge in r.get("gaps", []):
+                ytop, ybot = h - gs / 1e6, h - ge / 1e6
+                if merged and merged[-1][1] - ytop < gmin:
+                    merged[-1][1] = ybot
+                else:
+                    merged.append([ytop, ybot])
+            for ytop, ybot in merged:
+                band = max(ytop - ybot, gmin)
+                mid = (ytop + ybot) / 2
+                p = ax.add_patch(mpatches.Rectangle(
+                    (x - pill_w / 2, mid - band / 2), pill_w, band,
+                    facecolor="#111111", edgecolor="none", zorder=3.6))
+                p.set_clip_path(clip)
+
         ax.add_patch(mpatches.PathPatch(outline, facecolor="none", edgecolor=_COL_EDGE,
                                         linewidth=0.7, zorder=4))
         ax.text(x + 0.1, -tip - max_mb * 0.012, r["name"], ha="right", va="top",
@@ -641,8 +663,12 @@ def draw_karyogram(path, results, mode, title, threshold, terminal_bp,
         lo, hi = dens_range
         labels.append(f"Repeat density ({repeat_label}), "
                       f"{100 * lo:.0f}% → {100 * hi:.0f}%")
+    to_pt = 72 / fig.dpi
+    if gap_min is not None:
+        groups.append(Line2D([], [], color="#111111", linewidth=_GAP_PX * to_pt,
+                             solid_capstyle="butt"))
+        labels.append(f"Assembly gap (≥ {gap_min} N)")
     if show_internal:
-        to_pt = 72 / fig.dpi
         for _lim, px, lab in _INTERNAL_TIERS[::-1]:
             groups.append(Line2D([], [], color=_score_color(_COL_WEAK, 500, threshold),
                                  linewidth=px * to_pt, solid_capstyle="butt"))
@@ -676,10 +702,16 @@ def softmask_windows(seq: str, window: int):
     return out
 
 
+def find_gaps(seq: str, min_gap: int):
+    """Assembly gaps: (start, end) of every run of >= min_gap N/n."""
+    return [(m.start(), m.end())
+            for m in re.finditer(r"[Nn]{%d,}" % min_gap, seq)]
+
+
 def _scan_scaffold(args_tuple):
     """Worker: scan one scaffold for all motifs. Returns structured results."""
     (scaffold, seq, canonical, min_tandem, max_gap, window, no_hits,
-     want_softmask) = args_tuple
+     want_softmask, min_gap) = args_tuple
     seq_len = len(seq)
     result  = {}
     for fwd_motif, rev_motif in canonical.items():
@@ -705,7 +737,8 @@ def _scan_scaffold(args_tuple):
             "hits": hits,
         }
     softmask = softmask_windows(seq, window) if want_softmask else None
-    return scaffold, seq_len, result, softmask
+    gaps = find_gaps(seq, min_gap) if min_gap else None
+    return scaffold, seq_len, result, softmask, gaps
 
 
 # ---------------------------------------------------------------------------
@@ -918,6 +951,11 @@ def main():
     ap.add_argument("--repeat-bands", action="store_true",
                     help="Stripe chromosome bodies by repeat density, read from the "
                          "FASTA soft-masking (lowercase) unless --repeats-bed is given")
+    ap.add_argument("--gaps", action="store_true",
+                    help="Write assembly gaps (N runs) to <prefix>.gaps.bed and mark "
+                         "them on the karyograms as black lines")
+    ap.add_argument("--min-gap", type=int, default=10,
+                    help="Min N-run length counted as a gap by --gaps (default: 10)")
     ap.add_argument("--repeats-bed", metavar="BED",
                     help="Repeat intervals BED (e.g. Red -rpt, RepeatMasker->BED); "
                          "used for --repeat-bands instead of soft-masking (implies it)")
@@ -989,18 +1027,22 @@ def main():
         for scaffold, seq in open_fasta(args.input):
             yield (scaffold, seq, canonical,
                    args.min_tandem, args.max_gap, args.window, args.no_hits,
-                   want_softmask and len(seq) >= args.min_chr_size)
+                   want_softmask and len(seq) >= args.min_chr_size,
+                   args.min_gap if args.gaps else 0)
 
     scaffold_lengths = {}
     softmask_data = {}
+    gap_data = {}
 
     with multiprocessing.Pool(processes=args.threads) as pool:
-        for scaffold, seq_len, result, softmask in pool.imap(_scan_scaffold,
-                                                              task_iter()):
+        for scaffold, seq_len, result, softmask, gaps in pool.imap(
+                _scan_scaffold, task_iter()):
             print(f"  scaffold {scaffold}  len={seq_len:,}", file=sys.stderr)
             scaffold_lengths[scaffold] = seq_len
             if softmask is not None:
                 softmask_data[scaffold] = softmask
+            if gaps is not None:
+                gap_data[scaffold] = gaps
             for fwd_motif, data in result.items():
                 fwd_data[fwd_motif].append(data["fwd"])
                 rev_data[fwd_motif].append(data["rev"])
@@ -1057,6 +1099,16 @@ def main():
             write_hits_tsv(hits_path, hit_data[fwd_motif])
             print(f"[out] {hits_path}", file=sys.stderr)
 
+    if args.gaps:
+        gaps_path = f"{prefix}.gaps.bed"
+        with open(gaps_path, "w") as fh:
+            for scaffold in scaffold_lengths:          # input order
+                for gs, ge in gap_data.get(scaffold, []):
+                    fh.write(f"{scaffold}\t{gs}\t{ge}\t{ge - gs}\n")
+        n_gaps = sum(len(v) for v in gap_data.values())
+        print(f"[out] {gaps_path}  ({n_gaps:,} gaps >= {args.min_gap} bp)",
+              file=sys.stderr)
+
     # ------------------------------------------------------------------
     # Classification
     # ------------------------------------------------------------------
@@ -1106,6 +1158,9 @@ def main():
             for r in cls_results:
                 r["repeat"] = rep.get(r["name"], [])
 
+        for r in cls_results:
+            r["gaps"] = gap_data.get(r["name"], [])
+
         if draw_plots:
             for mode in ("strict", "loose"):
                 if mode == "strict":
@@ -1121,7 +1176,8 @@ def main():
                     terminal_bp=args.terminal_bp,
                     window=args.window,
                     show_internal=args.internal,
-                    repeat_label=repeat_label)
+                    repeat_label=repeat_label,
+                    gap_min=args.min_gap if args.gaps else None)
 
     print("[done]", file=sys.stderr)
 
