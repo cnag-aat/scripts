@@ -33,6 +33,9 @@ Usage:
       [--min-chr-size 5000000] [--score-threshold 100] [--terminal-bp 100000]
       [-o prefix] [--threads N] [--no-hits] [--no-karyogram]
       [--internal [--internal-threshold N]] [--repeat-bands] [--repeats-bed BED]
+
+  python telo_scan.py -i assembly.fasta --discover      # suggest a motif
+
 """
 
 import argparse
@@ -706,6 +709,165 @@ def _scan_scaffold(args_tuple):
 
 
 # ---------------------------------------------------------------------------
+# Motif discovery (--discover)
+# ---------------------------------------------------------------------------
+
+def _is_primitive(u: str) -> bool:
+    """False when u is a repeat of a shorter unit (e.g. ATAT, TTAGGCTTAGGC)."""
+    k = len(u)
+    return all(u != u[:p] * (k // p) for p in range(1, k) if k % p == 0)
+
+
+def _canonical_unit(u: str):
+    """
+    Canonical form of a repeat unit over all rotations of the unit and of its
+    reverse complement.  Returns (canonical, orientation) where orientation is
+    '+' when u itself (some rotation) is the canonical strand, else '-'.
+    """
+    rots = [u[i:] + u[:i] for i in range(len(u))]
+    rc = revcomp(u)
+    rc_rots = [rc[i:] + rc[:i] for i in range(len(rc))]
+    a, b = min(rots), min(rc_rots)
+    return (a, "+") if a <= b else (b, "-")
+
+
+def _conventional_rotation(u: str) -> str:
+    """Rotate so the unit starts at its longest T run (TTAGGG, TTAGGC, TTTAGGG)."""
+    best, best_len = 0, -1
+    for i in range(len(u)):
+        r = u[i:] + u[:i]
+        if r[0] != "T" or u[i - 1] == "T":   # must start a T run
+            continue
+        run = len(r) - len(r.lstrip("T"))
+        if run > best_len:
+            best, best_len = i, run
+    return u[best:] + u[:best]
+
+
+def _tandem_bp(seq: str, kmin: int, kmax: int, min_copies: int, min_len: int):
+    """
+    {(canonical, orientation): bp} for tandem arrays of primitive units of
+    length kmin..kmax with >= min_copies copies and >= min_len bp.
+    """
+    out = {}
+    s = seq.upper()
+    for k in range(kmin, kmax + 1):
+        pat = re.compile(r"([ACGT]{%d})\1{%d,}" % (k, min_copies - 1))
+        for m in pat.finditer(s):
+            if m.end() - m.start() < min_len:
+                continue
+            u = m.group(1)
+            if not _is_primitive(u):
+                continue
+            key = _canonical_unit(u)
+            out[key] = out.get(key, 0) + m.end() - m.start()
+    return out
+
+
+def _discover_worker(args_tuple):
+    scaffold, seq, end_bp, kmin, kmax, min_copies, min_len = args_tuple
+    L = len(seq)
+    five = _tandem_bp(seq[:end_bp], kmin, kmax, min_copies, min_len)
+    three = _tandem_bp(seq[max(0, L - end_bp):], kmin, kmax, min_copies, min_len)
+    mid0 = max(end_bp, L // 2 - end_bp)
+    interior_seq = seq[mid0:min(L - end_bp, mid0 + 2 * end_bp)]
+    interior = _tandem_bp(interior_seq, kmin, kmax, min_copies, min_len)
+    return scaffold, L, five, three, interior, len(interior_seq)
+
+
+def discover_motifs(fasta, min_chr_size, end_bp, kmin, kmax, threads,
+                    min_end_bp=100, min_copies=3, min_len=24, top=10):
+    """
+    Rank candidate telomeric repeat units by:
+      ends     — chromosome ends carrying >= min_end_bp of the unit,
+      oriented — of those, the fraction in telomeric orientation (one strand
+                 form at 3' ends, its reverse complement at 5' ends),
+      enrich   — per-bp density at ends vs. chromosome interiors.
+    Returns (rows, n_chrom); rows are dicts sorted best-first.
+    """
+    def tasks():
+        for name, seq in open_fasta(fasta):
+            if len(seq) >= max(min_chr_size, 4 * end_bp):
+                yield (name, seq, end_bp, kmin, kmax, min_copies, min_len)
+
+    stats = {}   # canon -> dict
+    n_chrom = term_len = int_len = 0
+    with multiprocessing.Pool(processes=threads) as pool:
+        for name, L, five, three, interior, ilen in pool.imap_unordered(
+                _discover_worker, tasks()):
+            n_chrom += 1
+            term_len += 2 * end_bp
+            int_len += ilen
+            canons = {c for c, _ in list(five) + list(three) + list(interior)}
+            for c in canons:
+                st = stats.setdefault(c, dict(term=0, interior=0, ends=0,
+                                              three_plus=0, three_minus=0,
+                                              five_plus=0, five_minus=0))
+                st["interior"] += interior.get((c, "+"), 0) + interior.get((c, "-"), 0)
+                for end, d in (("three", three), ("five", five)):
+                    p, m = d.get((c, "+"), 0), d.get((c, "-"), 0)
+                    st["term"] += p + m
+                    if p + m >= min_end_bp:
+                        st["ends"] += 1
+                        st[f"{end}_{'plus' if p >= m else 'minus'}"] += 1
+
+    rows = []
+    for c, st in stats.items():
+        if st["ends"] == 0:
+            continue
+        # telomeric orientation: X at 3' ends, revcomp(X) at 5' ends
+        fwd = st["three_plus"] + st["five_minus"]   # X = canonical strand
+        rev = st["three_minus"] + st["five_plus"]   # X = its revcomp
+        motif = c if fwd >= rev else revcomp(c)
+        enrich = ((st["term"] / term_len) /
+                  ((st["interior"] + 1) / max(int_len, 1)))
+        rows.append(dict(motif=_conventional_rotation(motif), k=len(c),
+                         ends=st["ends"], consistent=max(fwd, rev),
+                         oriented=max(fwd, rev) / st["ends"],
+                         term_bp=st["term"], interior_bp=st["interior"],
+                         enrich=enrich))
+    # Rank by ends in telomeric orientation: a subtelomeric satellite can sit
+    # at every end, but in random orientation; a telomere is strand-consistent.
+    rows.sort(key=lambda r: (-r["consistent"], -r["oriented"], -r["enrich"]))
+    return rows[:top], n_chrom
+
+
+def write_discover(path, rows, n_chrom, end_bp):
+    hdr = ["rank", "motif", "unit_len", "ends_with_array", "ends_total",
+           "oriented_frac", "terminal_bp", "interior_bp", "enrichment"]
+    with open(path, "w") as fh:
+        fh.write(f"# telo_scan --discover: tandem units in the terminal {end_bp:,} bp "
+                 f"of {n_chrom} chromosomes vs. their interiors\n")
+        fh.write("# motif is written as read on the top strand at 3' ends "
+                 "(G-rich strand convention); oriented_frac = ends in telomeric "
+                 "orientation\n")
+        fh.write("\t".join(hdr) + "\n")
+        for i, r in enumerate(rows, 1):
+            fh.write(f"{i}\t{r['motif']}\t{r['k']}\t{r['ends']}\t{2 * n_chrom}\t"
+                     f"{r['oriented']:.2f}\t{r['term_bp']}\t{r['interior_bp']}\t"
+                     f"{r['enrich']:.1f}\n")
+
+
+def report_discover(rows, n_chrom):
+    print(f"[discover] {n_chrom} chromosomes, {2 * n_chrom} ends", file=sys.stderr)
+    print(f"[discover] {'rank':>4}  {'motif':<12} {'ends':>9}  {'oriented':>8}  "
+          f"{'term_bp':>9}  {'enrich':>8}", file=sys.stderr)
+    for i, r in enumerate(rows, 1):
+        print(f"[discover] {i:>4}  {r['motif']:<12} {r['ends']:>4}/{2 * n_chrom:<4}  "
+              f"{r['oriented']:>8.2f}  {r['term_bp']:>9,}  {r['enrich']:>8.1f}",
+              file=sys.stderr)
+    if rows:
+        best = rows[0]
+        if best["ends"] >= max(2, n_chrom // 2) and best["oriented"] >= 0.8:
+            print(f"[discover] suggested: -m {best['motif']}", file=sys.stderr)
+        else:
+            print("[discover] no clear telomeric motif (best candidate is at few ends "
+                  "or not consistently oriented)", file=sys.stderr)
+    else:
+        print("[discover] no tandem arrays found at chromosome ends", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -719,7 +881,7 @@ def main():
     # --- scanning ---
     ap.add_argument("-i", "--input",  required=True,
                     help="Input FASTA (plain or gzipped)")
-    ap.add_argument("-m", "--motifs", nargs="+", required=True,
+    ap.add_argument("-m", "--motifs", nargs="+",
                     help="Telomeric motif(s), 5'→3' forward strand (e.g. TTAGGG)")
     ap.add_argument("--window",     type=int, default=10_000,
                     help="Window size bp (default 10000)")
@@ -760,7 +922,37 @@ def main():
                     help="Repeat intervals BED (e.g. Red -rpt, RepeatMasker->BED); "
                          "used for --repeat-bands instead of soft-masking (implies it)")
 
+    # --- discovery ---
+    ap.add_argument("--discover", action="store_true",
+                    help="Rank candidate telomeric repeat units from tandem arrays at "
+                         "chromosome ends (scaffolds >= --min-chr-size); writes "
+                         "<prefix>.discover.tsv.  Without -m, stops after discovery")
+    ap.add_argument("--discover-bp", type=int, default=20_000,
+                    help="Bp at each end searched by --discover (default: 20,000)")
+    ap.add_argument("--discover-k", type=int, nargs=2, default=[5, 25],
+                    metavar=("MIN", "MAX"),
+                    help="Repeat unit lengths considered by --discover (default: 5 25; "
+                         "5 nt = TTAGG of many arthropods, up to ~25 nt in some "
+                         "budding yeasts)")
+
     args = ap.parse_args()
+    if not args.motifs and not args.discover:
+        ap.error("give -m/--motifs, or --discover to find candidates")
+
+    if args.discover:
+        print(f"[discover] input={args.input}  end_bp={args.discover_bp:,}  "
+              f"k={args.discover_k[0]}-{args.discover_k[1]}  "
+              f"min_chr_size={args.min_chr_size:,}", file=sys.stderr)
+        rows, n_chrom = discover_motifs(
+            args.input, args.min_chr_size, args.discover_bp,
+            args.discover_k[0], args.discover_k[1], args.threads)
+        dpath = f"{args.output}.discover.tsv"
+        write_discover(dpath, rows, n_chrom, args.discover_bp)
+        report_discover(rows, n_chrom)
+        print(f"[out] {dpath}", file=sys.stderr)
+        if not args.motifs:
+            print("[done]", file=sys.stderr)
+            return
     if args.repeats_bed:
         args.repeat_bands = True
     draw_plots = not args.no_karyogram
@@ -920,7 +1112,7 @@ def main():
                     detail = "terminal window only"
                 else:
                     detail = f"terminal {args.terminal_bp // 1000} kb"
-                title = (f"Telomere classification — {mode}  "
+                title = (f"{'+'.join(canonical)} telomeres — {mode}  "
                          f"(threshold={args.score_threshold}/1000,  {detail})")
                 draw_karyogram(
                     f"{prefix}.karyogram.{mode}.png",
