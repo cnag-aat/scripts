@@ -16,6 +16,13 @@ Classification outputs (scaffolds >= --min-chr-size):
   <prefix>.classification.tsv          — per-chromosome table + summary stats
   <prefix>.karyogram.strict.png        — graphic, strict classification
   <prefix>.karyogram.loose.png         — graphic, loose classification (orange = loose-only)
+  <prefix>.internal.tsv                — interstitial telomeric runs (--internal)
+
+Karyogram: blue = telomere in the terminal window, orange = within --terminal-bp
+only (loose plot), grey = no signal; pale -> dark = score near threshold -> 1000.
+Colours are Okabe-Ito (colour-blind safe).  Tips are drawn outside the sequence
+coordinates.  --internal adds interstitial runs to the loose plot; --repeat-bands
+stripes chromosomes by repeat density (soft-mask, or --repeats-bed).
 
 Scores are normalised 0-1000 where 1000 = window 100% filled with the motif.
 Track names follow PretextGraph convention (5/3 keyboard shortcuts).
@@ -25,6 +32,7 @@ Usage:
       [--window 10000] [--min-tandem 2] [--max-gap 0]
       [--min-chr-size 5000000] [--score-threshold 100] [--terminal-bp 100000]
       [-o prefix] [--threads N] [--no-hits] [--no-karyogram]
+      [--internal [--internal-threshold N]] [--repeat-bands] [--repeats-bed BED]
 """
 
 import argparse
@@ -152,13 +160,6 @@ def write_hits_tsv(path, all_hits):
 # Classification — presence/absence at each chromosome end
 # ---------------------------------------------------------------------------
 
-# Karyogram colours
-_COL_PRESENT  = "#27AE60"   # green  — telomere confirmed (strict)
-_COL_MARGINAL = "#F39C12"   # orange — loose-only (terminal window absent)
-_COL_ABSENT   = "#C0392B"   # red    — no signal at this end
-_COL_BODY     = "#ECF0F1"   # light-grey chromosome body
-
-
 def is_sex_chr(name: str) -> bool:
     """Heuristic: True when the scaffold name looks like a sex chromosome."""
     stripped = re.sub(r"^(?:CHR(?:OMOSOME)?_?|LG_?|SUPER_?|SCAFFOLD_?)", "",
@@ -184,8 +185,34 @@ def _terminal_max_score(wins, counts, terminal_bp: int, from_start: bool) -> int
     return max(scores) if scores else 0
 
 
+def internal_runs(wins, counts, length, terminal_bp, threshold):
+    """
+    Interstitial telomeric runs: windows scoring >= threshold that lie wholly
+    more than terminal_bp from both scaffold ends.  Touching windows are merged.
+
+    Returns a list of dicts: start, end, max_score, motif_bp, where motif_bp is
+    the estimated amount of telomeric sequence (score/1000 * window bp, summed).
+    """
+    runs = []
+    for (ws, we), sc in zip(wins, counts):
+        if sc < threshold or ws < terminal_bp or we > length - terminal_bp:
+            continue
+        bp = sc / 1000 * (we - ws)
+        if runs and runs[-1]["end"] == ws:
+            r = runs[-1]
+            r["end"] = we
+            r["max_score"] = max(r["max_score"], sc)
+            r["motif_bp"] += bp
+        else:
+            runs.append(dict(start=ws, end=we, max_score=sc, motif_bp=bp))
+    for r in runs:
+        r["motif_bp"] = round(r["motif_bp"])
+    return runs
+
+
 def classify_chromosomes(comb_data, scaffold_lengths,
-                          min_chr_size, threshold, terminal_bp):
+                          min_chr_size, threshold, terminal_bp,
+                          internal_threshold=None):
     """
     Classify the 5' (coord start) and 3' (coord end) of every scaffold
     >= min_chr_size.  Uses the combined (fwd+rev) track, taking the
@@ -246,6 +273,10 @@ def classify_chromosomes(comb_data, scaffold_lengths,
             start_loose        = _pres(sl),
             end_loose          = _pres(el),
             class_loose        = _class(_pres(sl), _pres(el)),
+            # interstitial runs (only drawn/written when requested)
+            internal           = internal_runs(
+                wins, counts, length, terminal_bp,
+                threshold if internal_threshold is None else internal_threshold),
         ))
 
     results.sort(key=lambda r: -r["length"])
@@ -313,23 +344,157 @@ def write_classification_tsv(path, results, min_chr_size, threshold, terminal_bp
             fh.write(f"# >= 1 end       : {telo:4d}  ({pct(telo,         n)})\n")
 
 
-def draw_karyogram(path, results, mode, title):
-    """
-    Pill-shaped karyogram.  Chromosomes sorted largest→smallest, autosomes
-    first then sex chromosomes.  Each pill cap is coloured by telomere status:
+def write_internal_tsv(path, results, terminal_bp, threshold):
+    with open(path, "w") as fh:
+        fh.write("# telo_scan interstitial telomeric runs (combined strands, all motifs)\n")
+        fh.write(f"# windows >= {threshold}/1000, more than {terminal_bp:,} bp from both ends; "
+                 "touching windows merged\n")
+        fh.write("# motif_bp = estimated telomeric sequence = sum(score/1000 * window_bp)\n")
+        fh.write("scaffold\tstart\tend\tspan_bp\tmax_score\tmotif_bp\n")
+        for r in results:
+            for run in r["internal"]:
+                fh.write(f"{r['name']}\t{run['start']}\t{run['end']}\t"
+                         f"{run['end'] - run['start']}\t{run['max_score']}\t"
+                         f"{run['motif_bp']}\n")
 
-      strict graphic  — green / red
-      loose  graphic  — green (strict+loose) / orange (loose-only) / red (absent)
+
+def repeat_windows_from_bed(path, scaffold_lengths, window, wanted):
     """
+    Per-window (repeat_bp, window_bp) from a repeat BED (e.g. Red -rpt output,
+    RepeatMasker converted to BED).  Overlapping intervals are merged first.
+    Only scaffolds in `wanted` are kept.
+    """
+    ivs = {}
+    opener = gzip.open if path.endswith(".gz") else open
+    with opener(path, "rt") as fh:
+        for line in fh:
+            if not line.strip() or line.startswith(("#", "track", "browser")):
+                continue
+            f = line.split("\t") if "\t" in line else line.split()
+            if f[0] not in wanted:
+                continue
+            ivs.setdefault(f[0], []).append((int(f[1]), int(f[2])))
+    out = {}
+    for scaffold in wanted:
+        length = scaffold_lengths[scaffold]
+        wins = list(build_windows(length, window))
+        cov = [0] * len(wins)
+        merged = []
+        for a, b in sorted(ivs.get(scaffold, [])):
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        for a, b in merged:
+            a, b = max(a, 0), min(b, length)
+            for wi in range(a // window, (b - 1) // window + 1 if b > a else a // window):
+                ws, we = wins[wi]
+                cov[wi] += min(b, we) - max(a, ws)
+        out[scaffold] = [(c, we - ws) for c, (ws, we) in zip(cov, wins)]
+    return out
+
+
+def have_matplotlib() -> bool:
     try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        import matplotlib.patches as mpatches
+        import matplotlib  # noqa: F401
+        return True
     except ImportError:
-        print("[warn] matplotlib not found — skipping karyogram. "
-              "Install with: pip install matplotlib", file=sys.stderr)
-        return
+        return False
+
+
+# Karyogram palette — Okabe-Ito blue/orange (colour-blind safe)
+_COL_STRONG = "#0072B2"   # telomere in the terminal window (strict)
+_COL_WEAK   = "#E69F00"   # within terminal_bp only (loose) + interstitial runs
+_COL_BODY   = "#D4D4D4"   # chromosome body / end with no telomere signal
+_COL_EDGE   = "#6E6E6E"
+# Repeat-density stripes, light -> dark (kept light so pale orange stays visible)
+_REPEAT_GRAYS = ["#E6E6E6", "#D6D6D6", "#C7C7C7", "#B7B7B7", "#A8A8A8"]
+
+# Interstitial line thickness (px) by amount of telomeric sequence in the run
+_INTERNAL_TIERS = [(10_000, 9.0, "≥ 10 kb"), (2_000, 5.0, "2–10 kb"), (0, 2.5, "< 2 kb")]
+
+_TIP_PX = 9.0             # telomere tip height, drawn outside 0..length
+_BAND_PX = 2.5            # target height of one repeat-density stripe
+
+
+def _score_color(base, score, threshold):
+    """Pale at the threshold, darker toward 1000 (log scale), same hue."""
+    lo = max(threshold, 1)
+    t = (math.log(max(score, lo)) - math.log(lo)) / max(math.log(1000) - math.log(lo), 1e-9)
+    t = min(max(t, 0.0), 1.0)
+    from matplotlib.colors import to_rgb
+    b = [c for c in to_rgb(base)]
+    light = [c + (1 - c) * 0.55 for c in b]
+    dark = [c * 0.82 for c in b]
+    return tuple(l + (d - l) * t for l, d in zip(light, dark))
+
+
+def _tier_px(motif_bp):
+    for lim, px, _ in _INTERNAL_TIERS:
+        if motif_bp >= lim:
+            return px
+    return _INTERNAL_TIERS[-1][1]
+
+
+def _rounded_rect(x, w, y0, y1, rx, ry, n=10):
+    from matplotlib.path import Path
+    left, right = x - w / 2, x + w / 2
+    pts = []
+
+    def arc(cx, cy, a0, a1):
+        for j in range(n + 1):
+            t = a0 + (a1 - a0) * j / n
+            pts.append((cx + rx * math.cos(t), cy + ry * math.sin(t)))
+    arc(right - rx, y1 - ry, 0, math.pi / 2)
+    arc(left + rx, y1 - ry, math.pi / 2, math.pi)
+    arc(left + rx, y0 + ry, math.pi, 1.5 * math.pi)
+    arc(right - rx, y0 + ry, 1.5 * math.pi, 2 * math.pi)
+    pts.append(pts[0])
+    return Path(pts, [Path.MOVETO] + [Path.LINETO] * (len(pts) - 2) + [Path.CLOSEPOLY])
+
+
+def _bin_density(rep, per_bin):
+    """Collapse per-window (masked, called) into per_bin-window densities."""
+    out = []
+    for i in range(0, len(rep), per_bin):
+        m = sum(a for a, _ in rep[i:i + per_bin])
+        c = sum(b for _, b in rep[i:i + per_bin])
+        out.append(m / c if c else None)
+    return out
+
+
+def _percentile(vals, q):
+    v = sorted(vals)
+    if not v:
+        return 0.0
+    k = (len(v) - 1) * q
+    f = math.floor(k)
+    return v[f] + (v[min(f + 1, len(v) - 1)] - v[f]) * (k - f)
+
+
+def draw_karyogram(path, results, mode, title, threshold, terminal_bp,
+                   window, show_internal=False, repeat_label=None):
+    """
+    Karyogram, longest -> shortest (autosomes, then sex chromosomes).
+
+    Ends: telomere tips are drawn *beyond* the sequence (outside 0..length)
+    so near-end hits never sit under them.  The 5' (coordinate start) is on top.
+      strict — blue if the terminal window passes threshold, else body grey
+      loose  — blue (strict), orange (within terminal_bp only), else grey
+    Shade: pale near threshold -> darker toward 1000.
+    show_internal (loose only): interstitial runs as orange lines, thickness by
+    estimated telomeric bp, shade by max window score.
+    repeat_label: when set, each result carries r["repeat"] (per-window
+    (masked_bp, called_bp)) and the body is striped by repeat density.
+    """
+    import numpy as np
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.patches as mpatches
+    from matplotlib.colors import to_rgb
+    from matplotlib.legend_handler import HandlerTuple
+    from matplotlib.lines import Line2D
 
     autos = sorted([r for r in results if not is_sex_chr(r["name"])],
                    key=lambda r: -r["length"])
@@ -339,129 +504,151 @@ def draw_karyogram(path, results, mode, title):
     n = len(ordered)
     if n == 0:
         return
+    show_internal = show_internal and mode == "loose"
 
-    max_mb   = max(r["length_mb"] for r in ordered)
-    pill_w   = 0.55
-    radius   = pill_w / 2
-    x_step   = 1.0
-    fig_w    = max(6.0, n * 0.70 + 2.5)
-    fig_h    = 9.0
-
-    fig, ax = plt.subplots(figsize=(fig_w, fig_h))
-
-    # Use fixed axes bounds rather than a data-unit aspect ratio.  Chromosome
-    # length is expressed in Mb, whereas pill width is an ordinal x-axis unit;
-    # a circular Wedge in data coordinates would otherwise be flattened almost
-    # completely in the rendered image.
-    ax.set_xlim(-x_step * 0.9, n * x_step)
-    ax.set_ylim(-max_mb * 0.16, max_mb * 1.10)
-    fig.subplots_adjust(left=0.055, right=0.995, bottom=0.18, top=0.93)
+    max_mb = max(r["length_mb"] for r in ordered)
+    pill_w, x_step = 0.50, 0.78
+    fig, ax = plt.subplots(figsize=(max(5.0, n * 0.42 + 1.6), 8.0))
+    ax.set_xlim(-x_step * 0.8, (n - 0.4) * x_step)
+    ax.set_ylim(-max_mb * 0.06, max_mb * 1.05)
+    fig.subplots_adjust(left=0.08, right=0.99, bottom=0.20, top=0.93)
     fig.canvas.draw()
-    origin_px = ax.transData.transform((0, 0))
-    radius_px = ax.transData.transform((radius, 0))[0] - origin_px[0]
-    mb_px = ax.transData.transform((0, 1))[1] - origin_px[1]
-    cap_h = radius_px / mb_px
 
-    def _cap_colors(r):
-        if mode == "strict":
-            top = _COL_PRESENT if r["start_strict"] else _COL_ABSENT
-            bot = _COL_PRESENT if r["end_strict"]   else _COL_ABSENT
-        else:  # loose: 3-way colour
-            top = (_COL_PRESENT  if r["start_strict"] else
-                   _COL_MARGINAL if r["start_loose"]  else _COL_ABSENT)
-            bot = (_COL_PRESENT  if r["end_strict"]   else
-                   _COL_MARGINAL if r["end_loose"]    else _COL_ABSENT)
-        return top, bot
+    o = ax.transData.transform((0, 0))
+    x_px = ax.transData.transform((1, 0))[0] - o[0]       # px per x unit
+    mb_px = ax.transData.transform((0, 1))[1] - o[1]      # px per Mb
+    corner_px = 0.6 * pill_w / 2 * x_px
+    rx, ry = corner_px / x_px, corner_px / mb_px
+    tip = _TIP_PX / mb_px
+
+    # Cylindrical shading across the width (no centromere implied)
+    xs = np.linspace(-1, 1, 64)
+    shade = 1.04 - 0.13 * xs ** 2 + 0.04 * xs
+
+    def shaded(rgb_rows):
+        """rows (k,3) -> image (k,64,3) with side shading."""
+        return np.clip(np.asarray(rgb_rows)[:, None, :] * shade[None, :, None], 0, 1)
+
+    # Repeat-density stripes: bin size from the rendered scale, levels from
+    # this genome's own spread (2nd-98th percentile of bin densities).
+    stripes = {}
+    dens_range = None
+    if repeat_label:
+        per_bin = max(1, round(_BAND_PX / mb_px * 1e6 / window))
+        binned = {r["name"]: _bin_density(r.get("repeat") or [], per_bin) for r in ordered}
+        allv = [v for d in binned.values() for v in d if v is not None]
+        lo, hi = _percentile(allv, 0.02), _percentile(allv, 0.98)
+        dens_range = (lo, hi)
+        k = len(_REPEAT_GRAYS)
+        grays = [to_rgb(g) for g in _REPEAT_GRAYS]
+        for name, d in binned.items():
+            rows = []
+            for v in d:
+                if v is None:
+                    rows.append(to_rgb(_COL_BODY))
+                    continue
+                t = 0.0 if hi <= lo else (v - lo) / (hi - lo)
+                rows.append(grays[min(k - 1, max(0, int(t * k)))])
+            stripes[name] = rows
+
+    def end_col(strict, loose, s_strict, s_loose):
+        if strict:
+            return _score_color(_COL_STRONG, s_strict, threshold)
+        if mode == "loose" and loose:
+            return _score_color(_COL_WEAK, s_loose, threshold)
+        return None
 
     for i, r in enumerate(ordered):
-        x    = i * x_step
-        h    = r["length_mb"]
-        ybot = 0.0
-        ytop = h
-        top_col, bot_col = _cap_colors(r)
-        # Keep caps circular in display coordinates, but never let them
-        # overlap on very short chromosomes.
-        this_cap_h = min(cap_h, h / 2)
+        x, h = i * x_step, r["length_mb"]
+        outline = _rounded_rect(x, pill_w, -tip, h + tip, rx, ry)
+        clip = mpatches.PathPatch(outline, facecolor="none", edgecolor="none")
+        ax.add_patch(clip)
 
-        def _arc_points(center_y, start, stop):
-            return [
-                (x + radius * math.cos(theta),
-                 center_y + this_cap_h * math.sin(theta))
-                for theta in [start + (stop - start) * j / 24
-                              for j in range(25)]
-            ]
+        base = ax.imshow(shaded([to_rgb(_COL_BODY)]),
+                         extent=(x - pill_w / 2, x + pill_w / 2, -tip, h + tip),
+                         aspect="auto", zorder=2, interpolation="bicubic")
+        base.set_clip_path(clip)
+        if stripes.get(r["name"]):
+            rows = stripes[r["name"]]
+            # last bin may be partial: scale the image so bins keep true size
+            per_bin_mb = window * max(1, round(_BAND_PX / mb_px * 1e6 / window)) / 1e6
+            img_h = len(rows) * per_bin_mb
+            im = ax.imshow(shaded(rows),
+                           extent=(x - pill_w / 2, x + pill_w / 2, h - img_h, h),
+                           aspect="auto", zorder=2.2, interpolation="nearest")
+            band_clip = mpatches.Rectangle((x - pill_w / 2, 0), pill_w, h,
+                                           transform=ax.transData)
+            im.set_clip_path(band_clip)
 
-        top_arc = _arc_points(ytop - this_cap_h, math.pi, 0)
-        bot_arc = _arc_points(ybot + this_cap_h, math.pi, 2 * math.pi)
+        # Tips — 5' (coordinate start) on top, 3' (end) at the bottom
+        for col, y0 in (
+            (end_col(r["start_strict"], r["start_loose"],
+                     r["start_score_strict"], r["start_score_loose"]), h),
+            (end_col(r["end_strict"], r["end_loose"],
+                     r["end_score_strict"], r["end_score_loose"]), -tip)):
+            if col is None:
+                continue
+            p = ax.add_patch(mpatches.Rectangle((x - pill_w / 2, y0), pill_w, tip,
+                                                facecolor=col, edgecolor="none",
+                                                zorder=3))
+            p.set_clip_path(clip)
 
-        # Body — no edge so junction with caps is seamless.  The coloured
-        # caps occupy the first/last cap height of the chromosome.
-        ax.add_patch(mpatches.Rectangle(
-            (x - radius, ybot + this_cap_h), pill_w,
-            h - 2 * this_cap_h,
-            facecolor=_COL_BODY, edgecolor="none", zorder=2))
+        if show_internal:
+            for run in r["internal"]:
+                ytop, ybot = h - run["start"] / 1e6, h - run["end"] / 1e6
+                band = max(ytop - ybot, _tier_px(run["motif_bp"]) / mb_px)
+                mid = (ytop + ybot) / 2
+                p = ax.add_patch(mpatches.Rectangle(
+                    (x - pill_w / 2, mid - band / 2), pill_w, band,
+                    facecolor=_score_color(_COL_WEAK, run["max_score"], threshold),
+                    edgecolor="white" if repeat_label else "none",
+                    linewidth=0.5, zorder=3.5))
+                p.set_clip_path(clip)
 
-        # Top cap — 5' / coordinate start
-        ax.add_patch(mpatches.Polygon(
-            top_arc, closed=True, facecolor=top_col, edgecolor="none",
-            zorder=3))
+        ax.add_patch(mpatches.PathPatch(outline, facecolor="none", edgecolor=_COL_EDGE,
+                                        linewidth=0.7, zorder=4))
+        ax.text(x + 0.1, -tip - max_mb * 0.012, r["name"], ha="right", va="top",
+                fontsize=9, rotation=55, rotation_mode="anchor")
 
-        # Bottom cap — 3' / coordinate end
-        ax.add_patch(mpatches.Polygon(
-            bot_arc, closed=True, facecolor=bot_col, edgecolor="none",
-            zorder=3))
-
-        # Thin outline of the complete pill drawn last (highest zorder)
-        ax.plot(*zip(*top_arc), color="#555", linewidth=0.5, zorder=4)
-        ax.plot(*zip(*bot_arc), color="#555", linewidth=0.5, zorder=4)
-        # Left and right sides
-        ax.plot([x - radius, x - radius],
-                [ybot + this_cap_h, ytop - this_cap_h],
-                color="#555", linewidth=0.5, zorder=4)
-        ax.plot([x + radius, x + radius],
-                [ybot + this_cap_h, ytop - this_cap_h],
-                color="#555", linewidth=0.5, zorder=4)
-
-        # Name label
-        ax.text(x, -max_mb * 0.03, r["name"],
-                ha="center", va="top", fontsize=12,
-                rotation=45, rotation_mode="anchor")
-
-    # Dashed separator between autosomes and sex chromosomes
-    # if autos and sex:
-    #     sep_x = len(autos) * x_step - x_step * 0.5
-    #     ax.axvline(sep_x, color="#95A5A6", linewidth=0.8,
-    #                linestyle="--", alpha=0.6, zorder=1)
-    #     ax.text(sep_x + 0.12, max_mb * 1.01, "sex",
-    #             fontsize=10, color="#7F8C8D", va="bottom")
-
-    # End-type labels on the y-axis side
-    ax.text(-0.5, max_mb,  "5′", ha="right", va="center", fontsize=12, color="#444")
-    ax.text(-0.5, 0.0,     "3′", ha="right", va="center", fontsize=12, color="#444")
-
-    # Legend
-    handles = [
-        mpatches.Patch(facecolor=_COL_PRESENT, label="Present (strict)"),
-    ]
-    if mode == "loose":
-        handles.append(
-            mpatches.Patch(facecolor=_COL_MARGINAL,
-                           label="Present (loose only — terminal window absent)"))
-    handles += [
-        mpatches.Patch(facecolor=_COL_ABSENT, label="Absent"),
-        mpatches.Patch(facecolor=_COL_BODY,   label="Chromosome body"),
-    ]
-    ax.legend(handles=handles, loc="upper right", fontsize=12, framealpha=0.92)
-
-    # Axes
-    ax.set_ylabel("Length (Mb)", fontsize=12)
-    ax.yaxis.set_major_formatter(
-        plt.FuncFormatter(lambda v, _: f"{v:.0f}"))
+    ax.text(-0.30, max_mb + tip / 2, "5′", ha="right", va="center", fontsize=11, color="#444")
+    ax.text(-0.30, -tip / 2, "3′", ha="right", va="center", fontsize=11, color="#444")
+    ax.set_ylabel("Length (Mb)", fontsize=11)
+    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.0f}"))
+    ax.set_yticks([v for v in ax.get_yticks() if 0 <= v <= max_mb])
     ax.set_xticks([])
-    for spine in ("top", "right", "bottom"):
-        ax.spines[spine].set_visible(False)
+    for sp in ("top", "right", "bottom"):
+        ax.spines[sp].set_visible(False)
+    ax.spines["left"].set_bounds(0, max_mb)
 
-    ax.set_title(title, fontsize=14, pad=10)
+    # Legend (below the plot so it never covers a chromosome)
+    ramp = (threshold + 10, 300, 1000)
+    groups = [tuple(mpatches.Patch(facecolor=_score_color(_COL_STRONG, v, threshold),
+                                   edgecolor="none") for v in ramp)]
+    labels = [f"Telomere in terminal window (pale → dark = score {threshold} → 1000)"]
+    if mode == "loose":
+        groups.append(tuple(mpatches.Patch(facecolor=_score_color(_COL_WEAK, v, threshold),
+                                           edgecolor="none") for v in ramp))
+        labels.append(f"Telomere within {terminal_bp // 1000} kb only"
+                      + (" / interstitial run" if show_internal else ""))
+    groups.append(mpatches.Patch(facecolor=_COL_BODY, edgecolor=_COL_EDGE, linewidth=0.6))
+    labels.append("No telomere signal")
+    if repeat_label:
+        groups.append(tuple(mpatches.Patch(facecolor=g, edgecolor="none")
+                            for g in _REPEAT_GRAYS))
+        lo, hi = dens_range
+        labels.append(f"Repeat density ({repeat_label}), "
+                      f"{100 * lo:.0f}% → {100 * hi:.0f}%")
+    if show_internal:
+        to_pt = 72 / fig.dpi
+        for _lim, px, lab in _INTERNAL_TIERS[::-1]:
+            groups.append(Line2D([], [], color=_score_color(_COL_WEAK, 500, threshold),
+                                 linewidth=px * to_pt, solid_capstyle="butt"))
+            labels.append(f"Interstitial run, {lab} telomeric sequence")
+    ax.legend(groups, labels, handler_map={tuple: HandlerTuple(ndivide=None, pad=0)},
+              loc="upper center", bbox_to_anchor=(0.5, -0.09), ncol=2,
+              frameon=False, fontsize=8.5, handlelength=3.2)
+
+    ax.set_title(title, fontsize=12, pad=10)
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     print(f"[out] {path}", file=sys.stderr)
@@ -471,9 +658,25 @@ def draw_karyogram(path, results, mode, title):
 # Multiprocessing worker
 # ---------------------------------------------------------------------------
 
+def softmask_windows(seq: str, window: int):
+    """
+    Per-window soft-mask counts: list of (masked_bp, called_bp), where
+    called_bp excludes N/n gaps and masked_bp counts lowercase acgt.
+    Uses str.count (C speed) rather than per-base Python loops.
+    """
+    out = []
+    for ws, we in build_windows(len(seq), window):
+        w = seq[ws:we]
+        n = w.count("N") + w.count("n")
+        masked = w.count("a") + w.count("c") + w.count("g") + w.count("t")
+        out.append((masked, (we - ws) - n))
+    return out
+
+
 def _scan_scaffold(args_tuple):
     """Worker: scan one scaffold for all motifs. Returns structured results."""
-    scaffold, seq, canonical, min_tandem, max_gap, window, no_hits = args_tuple
+    (scaffold, seq, canonical, min_tandem, max_gap, window, no_hits,
+     want_softmask) = args_tuple
     seq_len = len(seq)
     result  = {}
     for fwd_motif, rev_motif in canonical.items():
@@ -498,7 +701,8 @@ def _scan_scaffold(args_tuple):
             "comb": (scaffold, wins_f, cnts_c),
             "hits": hits,
         }
-    return scaffold, seq_len, result
+    softmask = softmask_windows(seq, window) if want_softmask else None
+    return scaffold, seq_len, result, softmask
 
 
 # ---------------------------------------------------------------------------
@@ -540,7 +744,31 @@ def main():
     ap.add_argument("--no-karyogram",    action="store_true",
                     help="Skip karyogram PNG output (requires matplotlib)")
 
+    # --- karyogram extras ---
+    ap.add_argument("--internal", action="store_true",
+                    help="Report interstitial telomeric runs (> --terminal-bp from both "
+                         "ends) to <prefix>.internal.tsv and draw them on the loose "
+                         "karyogram; line thickness = estimated telomeric bp "
+                         "(<2 kb, 2-10 kb, >=10 kb)")
+    ap.add_argument("--internal-threshold", type=int, default=None,
+                    help="Min window score (0-1000) for interstitial runs "
+                         "(default: --score-threshold)")
+    ap.add_argument("--repeat-bands", action="store_true",
+                    help="Stripe chromosome bodies by repeat density, read from the "
+                         "FASTA soft-masking (lowercase) unless --repeats-bed is given")
+    ap.add_argument("--repeats-bed", metavar="BED",
+                    help="Repeat intervals BED (e.g. Red -rpt, RepeatMasker->BED); "
+                         "used for --repeat-bands instead of soft-masking (implies it)")
+
     args = ap.parse_args()
+    if args.repeats_bed:
+        args.repeat_bands = True
+    draw_plots = not args.no_karyogram
+    if draw_plots and not have_matplotlib():
+        print("[warn] matplotlib not found — skipping karyograms. "
+              "Install with: pip install matplotlib", file=sys.stderr)
+        draw_plots = False
+    want_softmask = draw_plots and args.repeat_bands and not args.repeats_bed
 
     # ------------------------------------------------------------------
     # Canonicalise motifs
@@ -568,14 +796,19 @@ def main():
     def task_iter():
         for scaffold, seq in open_fasta(args.input):
             yield (scaffold, seq, canonical,
-                   args.min_tandem, args.max_gap, args.window, args.no_hits)
+                   args.min_tandem, args.max_gap, args.window, args.no_hits,
+                   want_softmask and len(seq) >= args.min_chr_size)
 
     scaffold_lengths = {}
+    softmask_data = {}
 
     with multiprocessing.Pool(processes=args.threads) as pool:
-        for scaffold, seq_len, result in pool.imap(_scan_scaffold, task_iter()):
+        for scaffold, seq_len, result, softmask in pool.imap(_scan_scaffold,
+                                                              task_iter()):
             print(f"  scaffold {scaffold}  len={seq_len:,}", file=sys.stderr)
             scaffold_lengths[scaffold] = seq_len
+            if softmask is not None:
+                softmask_data[scaffold] = softmask
             for fwd_motif, data in result.items():
                 fwd_data[fwd_motif].append(data["fwd"])
                 rev_data[fwd_motif].append(data["rev"])
@@ -642,6 +875,7 @@ def main():
     cls_results = classify_chromosomes(
         comb_data, scaffold_lengths,
         args.min_chr_size, args.score_threshold, args.terminal_bp,
+        internal_threshold=args.internal_threshold,
     )
 
     if not cls_results:
@@ -654,7 +888,33 @@ def main():
             args.min_chr_size, args.score_threshold, args.terminal_bp)
         print(f"[out] {tsv_path}", file=sys.stderr)
 
-        if not args.no_karyogram:
+        if args.internal:
+            int_thr = (args.score_threshold if args.internal_threshold is None
+                       else args.internal_threshold)
+            int_path = f"{prefix}.internal.tsv"
+            write_internal_tsv(int_path, cls_results, args.terminal_bp, int_thr)
+            n_runs = sum(len(r["internal"]) for r in cls_results)
+            print(f"[out] {int_path}  ({n_runs} interstitial runs)", file=sys.stderr)
+
+        repeat_label = None
+        if draw_plots and args.repeat_bands:
+            if args.repeats_bed:
+                rep = repeat_windows_from_bed(
+                    args.repeats_bed, scaffold_lengths, args.window,
+                    {r["name"] for r in cls_results})
+                repeat_label = "BED"
+            else:
+                rep = softmask_data
+                repeat_label = "soft-mask"
+            if not any(m for r in cls_results for m, _ in rep.get(r["name"], [])):
+                print(f"[warn] --repeat-bands: no repeats found ({repeat_label} "
+                      "empty for all chromosomes) — drawing plain bodies",
+                      file=sys.stderr)
+                repeat_label = None
+            for r in cls_results:
+                r["repeat"] = rep.get(r["name"], [])
+
+        if draw_plots:
             for mode in ("strict", "loose"):
                 if mode == "strict":
                     detail = "terminal window only"
@@ -664,7 +924,12 @@ def main():
                          f"(threshold={args.score_threshold}/1000,  {detail})")
                 draw_karyogram(
                     f"{prefix}.karyogram.{mode}.png",
-                    cls_results, mode, title)
+                    cls_results, mode, title,
+                    threshold=args.score_threshold,
+                    terminal_bp=args.terminal_bp,
+                    window=args.window,
+                    show_internal=args.internal,
+                    repeat_label=repeat_label)
 
     print("[done]", file=sys.stderr)
 
