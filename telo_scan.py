@@ -39,6 +39,14 @@ Usage:
 
   python telo_scan.py -i assembly.fasta --discover      # suggest a motif
 
+Requirements:
+  Python >= 3.6, standard library only for scanning, tables and --discover.
+  Karyograms additionally need matplotlib (which brings numpy); without it the
+  script still writes all tables and skips the plots with a warning.
+    conda create -n telo -c conda-forge python matplotlib
+  On SLURM nodes with a shared/network TMPDIR, set TMPDIR=/tmp (or other local
+  scratch) to avoid a harmless multiprocessing cleanup error at exit.
+
 """
 
 import argparse
