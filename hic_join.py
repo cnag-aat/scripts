@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Apply Hi-C scaffold joins to a chromosome-level assembly, then re-sort and
-rename it and regenerate its ENA chromosome / unlocalised lists.
+rename it and regenerate its chromosome / unlocalised lists.
+
+Two chromosome-list formats are accepted (detected from the content):
+  * ENA (tab-separated): name, label, type[, location], plus a separate
+    unlocalised list (-u: name, label). Writes ENA lists back.
+  * curation CSV (*.chromosome.list.csv from pretext-to-asm): name, label,
+    localised -- "yes" for chromosomes, "no" for unlocs, which are listed with
+    the label of their chromosome. No -u. Writes a CSV back, each chromosome
+    followed by its unlocs.
 
 Joins only -- breaks need coordinate-level work and are best done in
 PretextView. Each join is written as colon-separated components, each with an
@@ -29,22 +37,32 @@ unplaced (named after its first component). Unlocs of every chromosome in a
 join move to the joined chromosome. Any component (unloc or unplaced) used in
 a join is consumed.
 
-Output order: autosomes by decreasing length, renamed PREFIX_1..PREFIX_N;
-sex chromosomes (X, Y, Z, W; X1 before X2) as PREFIX_<label>; organelles
-(names kept); unlocs, grouped by their new chromosome in the order above and
-renamed <chrom>_unloc_1..k (k ordered by the old unloc number, components of a
-join in join order); unplaced sequences by decreasing length (names kept).
+Chromosome names are rebuilt as <before><label><after>, where <before> and
+<after> are taken from the input chromosome names (SUPER_12 -> "SUPER_", "";
+SUPER_12_HAP1 -> "SUPER_", "_HAP1"); override with --prefix/--suffix. If every
+autosome label is a number, autosomes are renumbered 1..N by decreasing
+length. Otherwise (e.g. nematode I, II, ... X) labels are kept and a joined
+chromosome is labelled with its chromosomes' labels joined by "_" (I_II).
+
+Output FASTA order: autosomes by decreasing length; sex chromosomes (X, Y, Z,
+W; X1 before X2); organelles (names kept); unlocs, grouped by their new
+chromosome in the order above and renamed <chrom>_unloc_1..k (k ordered by the
+old unloc number, components of a join in join order); unplaced sequences by
+decreasing length (names kept).
 
 Outputs (given --out-prefix P):
     P.asm.fa.gz                  new assembly (bgzip/pigz if available)
-    P.chromosome.list.txt.gz     ENA chromosome list
-    P.unlocalized.txt.gz         ENA unlocalised list (if any unlocs)
+    P.chromosome.list.txt.gz     ENA chromosome list            } ENA input
+    P.unlocalized.txt.gz         ENA unlocalised list (if any)  }
+    P.chromosome.list.csv        curation CSV list (.gz if the input was)  } CSV input
     P.agp                        AGP 2.1: new sequences in terms of old ones
     P.rename.tsv                 old_name  new_name  orientation  length
 
 Usage:
     hic_join.py -f asm.fa.gz -c chromosome.list.txt.gz -u unlocalized.txt.gz \\
         --join 'SUPER_12(-):SUPER_4(+)' -o ibLobTrog1.3
+    hic_join.py -f nxParLilf1.1.primary.fa -c nxParLilf1.1.primary.chromosome.list.csv \\
+        -J joins.txt -o nxParLilf1.2.primary
 """
 import argparse
 import gzip
@@ -57,7 +75,8 @@ SEX_RE = re.compile(r"^(X|Y|Z|W)(\d*)$")
 SEX_ORDER = {"X": 0, "Y": 1, "Z": 2, "W": 3}
 ORGANELLE_LABELS = {"MT", "M", "MITO", "PLTD", "CP"}
 COMP_RE = re.compile(r"^(?P<name>[^()\s]+?)(?:\((?P<strand>[+-])\))?$")
-COMP_NUMBERED_UNLOC_RE = re.compile(r"_unloc_(\d+)$")
+# unloc number, wherever it sits (SUPER_2_unloc_3, SUPER_W_unloc_3_HAP1)
+COMP_NUMBERED_UNLOC_RE = re.compile(r"_unloc_(\d+)")
 
 _COMP = bytes.maketrans(b"ACGTRYKMBVDHNacgtrykmbvdhn",
                         b"TGCAYRMKVBHDNtgcayrmkvbhdn")
@@ -100,17 +119,57 @@ def read_fasta(path):
 
 
 def read_chrom_list(path):
-    """Return list of [name, label, type, (location...)] rows."""
-    rows = []
+    """Return (fmt, chromosome rows, unloc rows).
+
+    fmt is "ena" (tab-separated name, label, type[, location]) or "csv"
+    (comma-separated name, label, yes|no; "no" rows are unlocs, returned as
+    (name, label) unloc rows). CSV chromosome rows are returned as
+    [name, label, "chromosome"] so both formats classify the same way.
+    """
     with open_text(path) as fh:
-        for line in fh:
-            if not line.strip() or line.startswith("#"):
-                continue
-            f = line.rstrip("\r\n").split("\t")
+        lines = [ln.rstrip("\r\n") for ln in fh
+                 if ln.strip() and not ln.startswith("#")]
+    if not lines:
+        die(f"{path}: empty chromosome list")
+    fmt = "ena" if "\t" in lines[0] else "csv"
+    rows, unlocs = [], []
+    for line in lines:
+        if fmt == "ena":
+            f = line.split("\t")
             if len(f) < 3:
                 die(f"{path}: expected >=3 tab-separated columns: {line!r}")
             rows.append(f)
-    return rows
+            continue
+        f = [x.strip() for x in line.split(",")]
+        if len(f) != 3 or f[2].lower() not in ("yes", "no"):
+            die(f"{path}: expected 'name,label,yes|no': {line!r}")
+        if f[2].lower() == "yes":
+            rows.append([f[0], f[1], "chromosome"])
+        else:
+            unlocs.append((f[0], f[1]))
+    return fmt, rows, unlocs
+
+
+def name_template(rows, kind):
+    """Find the (before, after) text around the label in chromosome names,
+    e.g. SUPER_12_HAP1 with label 12 -> ("SUPER_", "_HAP1"). Returns the set
+    of distinct templates seen."""
+    seen = set()
+    for row in rows:
+        name, label = row[0], row[1]
+        if kind[name] not in ("autosome", "sex"):
+            continue
+        i = name.find(label)
+        while i != -1:
+            j = i + len(label)
+            if ((i == 0 or not name[i - 1].isalnum())
+                    and (j == len(name) or not name[j].isalnum())):
+                seen.add((name[:i], name[j:]))
+                break
+            i = name.find(label, i + 1)
+        else:
+            seen.add(None)  # label not found in name
+    return seen
 
 
 def read_unloc_list(path):
@@ -144,6 +203,10 @@ def is_organelle(row):
     loc = row[3].lower() if len(row) > 3 else ""
     return (label in ORGANELLE_LABELS or typ.startswith("circular")
             or loc in ("mitochondrion", "chloroplast", "plastid"))
+
+
+def kinds_names(comps, kind, which):
+    return [n for n, _ in comps if kind[n] == which]
 
 
 def revcomp(seq):
@@ -189,17 +252,23 @@ def main():
         epilog="See the script header for join syntax and ordering rules.")
     ap.add_argument("-f", "--fasta", required=True, help="assembly FASTA(.gz)")
     ap.add_argument("-c", "--chrom-list", required=True,
-                    help="ENA chromosome list (name, label, type[, location])")
+                    help="ENA chromosome list (name, label, type[, location]; "
+                    "tab-separated) or curation CSV (name,label,yes|no)")
     ap.add_argument("-u", "--unloc-list",
-                    help="ENA unlocalised list (name, chromosome label)")
+                    help="ENA unlocalised list (name, chromosome label); "
+                    "not used with a CSV list, which includes the unlocs")
     ap.add_argument("-j", "--join", action="append", default=[],
                     help="join, e.g. 'SUPER_12(-):SUPER_4(+)' (repeatable)")
     ap.add_argument("-J", "--joins", help="file with one join per line")
     ap.add_argument("-o", "--out-prefix", required=True)
     ap.add_argument("--gap", type=int, default=200,
                     help="N-gap length between joined components [200]")
-    ap.add_argument("--prefix", default="SUPER",
-                    help="chromosome name prefix for renaming [SUPER]")
+    ap.add_argument("--prefix",
+                    help="text before the label in new chromosome names, e.g. "
+                    "'SUPER_' [taken from the input names]")
+    ap.add_argument("--suffix",
+                    help="text after the label, e.g. '_HAP1' [taken from the "
+                    "input names]")
     ap.add_argument("--width", type=int, default=60, help="FASTA line width [60]")
     ap.add_argument("--threads", type=int, default=4,
                     help="compression threads [4]")
@@ -218,8 +287,14 @@ def main():
 
     print(f"Reading {args.fasta} ...", file=sys.stderr)
     seqs = read_fasta(args.fasta)
-    chrom_rows = read_chrom_list(args.chrom_list)
-    unloc_rows = read_unloc_list(args.unloc_list) if args.unloc_list else []
+    fmt, chrom_rows, unloc_rows = read_chrom_list(args.chrom_list)
+    if fmt == "csv":
+        if args.unloc_list:
+            die("a CSV chromosome list already includes the unlocs (rows "
+                "ending in 'no'); do not also give -u")
+    elif args.unloc_list:
+        unloc_rows = read_unloc_list(args.unloc_list)
+    print(f"Chromosome list format: {fmt.upper()}", file=sys.stderr)
 
     # ---- classify input sequences -------------------------------------
     kind = {}          # name -> autosome|sex|organelle|unloc|unplaced
@@ -253,6 +328,27 @@ def main():
         unloc_parent[name] = name_of_label[label]
     for name in seqs:
         kind.setdefault(name, "unplaced")
+
+    # ---- naming scheme ------------------------------------------------------
+    templates = name_template(chrom_rows, kind)
+    if len(templates) == 1 and None not in templates:
+        before, after = next(iter(templates))
+    elif args.prefix is None and args.suffix is None:
+        die("cannot work out how chromosome names are built from their "
+            f"labels (found {sorted(t for t in templates if t) or 'none'}"
+            f"{', and names without their label' if None in templates else ''}"
+            "); give --prefix (and --suffix)")
+    else:
+        before, after = "", ""
+    if args.prefix is not None:
+        before = args.prefix
+    if args.suffix is not None:
+        after = args.suffix
+    auto_labels = [label_of[n] for n in label_of if kind[n] == "autosome"]
+    renumber = all(lb.isdigit() for lb in auto_labels)
+    print(f"Chromosome names: {before}<label>{after}; autosomes "
+          + ("renumbered by decreasing length" if renumber
+             else "keep their (non-numeric) labels"), file=sys.stderr)
 
     # ---- build molecules --------------------------------------------------
     # molecule: dict(components=[(old, strand)], kind, sex_label, unlocs=[old])
@@ -290,13 +386,18 @@ def main():
                   file=sys.stderr)
         molecules.append(dict(components=comps, kind=mk,
                               sex_label=sex_labels[0] if sex_labels else None,
+                              auto_labels=[label_of[n] for n in kinds_names(
+                                  comps, kind, "autosome")],
                               join=txt))
     for name in seqs:
         if name in used or kind[name] == "unloc":
             continue
         molecules.append(dict(components=[(name, "+")], kind=kind[name],
                               sex_label=label_of.get(name) if kind[name] == "sex"
-                              else None, join=None))
+                              else None,
+                              auto_labels=[label_of[name]]
+                              if kind[name] == "autosome" else [],
+                              join=None))
     # unlocs follow their parent chromosome into whatever molecule it is in
     for m in molecules:
         m["unlocs"] = []
@@ -323,9 +424,11 @@ def main():
     unpl = sorted((m for m in molecules if m["kind"] == "unplaced"),
                   key=lambda m: (-m["length"], m["components"][0][0]))
     for i, m in enumerate(auto, 1):
-        m["name"], m["label"] = f"{args.prefix}_{i}", str(i)
+        m["label"] = str(i) if renumber else "_".join(m["auto_labels"])
+        m["name"] = f"{before}{m['label']}{after}"
     for m in sex:
-        m["name"], m["label"] = f"{args.prefix}_{m['sex_label']}", m["sex_label"]
+        m["label"] = m["sex_label"]
+        m["name"] = f"{before}{m['label']}{after}"
     for m in org:
         m["name"] = m["components"][0][0]
     for m in unpl:
@@ -339,7 +442,7 @@ def main():
     new_names = [m["name"] for m in chroms + org + unpl] + [u[0] for u in unloc_out]
     if len(set(new_names)) != len(new_names):
         die("output name collision (an unplaced sequence already uses a "
-            f"{args.prefix}_* name?)")
+            f"{before}*{after} name?)")
 
     # ---- write ------------------------------------------------------------
     P = args.out_prefix
@@ -393,15 +496,30 @@ def main():
     if total_out != expected:
         die(f"length check failed: wrote {total_out}, expected {expected}")
 
-    with gzip.open(f"{P}.chromosome.list.txt.gz", "wt") as fh:
-        for m in chroms:
-            fh.write(f"{m['name']}\t{m['label']}\tchromosome\n")
-        for m in org:
-            fh.write("\t".join(organelle_rows[m["name"]]) + "\n")
-    if unloc_out:
-        with gzip.open(f"{P}.unlocalized.txt.gz", "wt") as fh:
-            for new, _, label in unloc_out:
-                fh.write(f"{new}\t{label}\n")
+    if fmt == "csv":
+        # each chromosome followed by its unlocs, as pretext-to-asm writes it
+        gz = args.chrom_list.endswith(".gz")
+        out = f"{P}.chromosome.list.csv" + (".gz" if gz else "")
+        unlocs_of = {}
+        for new, _, label in unloc_out:
+            unlocs_of.setdefault(label, []).append(new)
+        with (gzip.open(out, "wt") if gz else open(out, "w")) as fh:
+            for m in chroms:
+                fh.write(f"{m['name']},{m['label']},yes\n")
+                for u in unlocs_of.get(m["label"], []):
+                    fh.write(f"{u},{m['label']},no\n")
+            for m in org:
+                fh.write(f"{m['name']},{label_of[m['name']]},yes\n")
+    else:
+        with gzip.open(f"{P}.chromosome.list.txt.gz", "wt") as fh:
+            for m in chroms:
+                fh.write(f"{m['name']}\t{m['label']}\tchromosome\n")
+            for m in org:
+                fh.write("\t".join(organelle_rows[m["name"]]) + "\n")
+        if unloc_out:
+            with gzip.open(f"{P}.unlocalized.txt.gz", "wt") as fh:
+                for new, _, label in unloc_out:
+                    fh.write(f"{new}\t{label}\n")
 
     # ---- report -------------------------------------------------------------
     print(f"Input: {len(seqs)} seqs, {total_in:,} bp; output "
