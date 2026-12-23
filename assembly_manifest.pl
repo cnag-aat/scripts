@@ -46,6 +46,15 @@ my $LR_PLATFORM = "OXFORD_NANOPORE";
 my $man = 0;
 my $help = 0;
 
+# Site settings: option > environment variable > default (CNAG assembly team)
+my $software     = $ENV{ASSEMBLY_SOFTWARE} // '/home/groups/assembly/software';
+my $gfastats_env = $ENV{GFASTATS_ENV};     # default: <software>/conda/gfastats-1.3.6-3
+my $java_env     = $ENV{JAVA_ENV};         # default: <software>/conda/JAVA
+my $webin_cli    = $ENV{WEBIN_CLI_JAR};    # default: <software>/src/webin-cli-validator/webin-cli-9.0.0.jar
+my $webin        = $ENV{WEBIN_ACCOUNT} // 'CNAG';
+my $center       = $ENV{WEBIN_CENTER}  // 'CNAG';
+my $umbrella     = $ENV{ENA_UMBRELLA}  // 'PRJEB61747';
+
 GetOptions(
     'name:s' => \$name,
 	'assembly|fasta|fa|f:s' => \$assembly_fasta,
@@ -60,17 +69,29 @@ GetOptions(
     'project:s' => \$given_assembly_project,
     'runs:s' => \$given_runs,
     'hifi|pb|pacbio' => \$pb,
-    'help|?' => \$help, 
+    'webin=s' => \$webin,
+    'software=s' => \$software,
+    'gfastats-env=s' => \$gfastats_env,
+    'java-env=s' => \$java_env,
+    'webin-cli=s' => \$webin_cli,
+    'center=s' => \$center,
+    'umbrella=s' => \$umbrella,
+    'help|h|?' => \$help,
 ) or pod2usage(2);
 
-pod2usage(1) if $help;
-# # Check required
-# pod2usage("$0: --name is required\n")     unless defined $name;
-# pod2usage("$0: --assembly is required\n") unless defined $assembly_fasta;
-# pod2usage("$0: --chr is required\n")      unless defined $chrlist;
-# pod2usage("$0: --cov is required\n")      unless defined $coverage;
-# pod2usage("$0: --species is required\n")  unless defined $species;
-# pod2usage("$0: --project is required\n")  unless defined $given_assembly_project;
+pod2usage(-exitval => 0, -verbose => 1) if $help;
+$software =~ s{/+$}{};
+$gfastats_env //= "$software/conda/gfastats-1.3.6-3";
+$java_env     //= "$software/conda/JAVA";
+$webin_cli    //= "$software/src/webin-cli-validator/webin-cli-9.0.0.jar";
+my @missing = grep { defined } (
+    $name           ? undef : '-name',
+    $assembly_fasta ? undef : '-assembly',
+    $coverage       ? undef : '-cov',
+    $species        ? undef : '-species',
+    $biosample      ? undef : '-sample',
+);
+pod2usage(-exitval => 2, -verbose => 0, -message => "Missing: @missing (see -help)\n") if @missing;
 
 
 
@@ -80,8 +101,9 @@ $manifest{COVERAGE}=$coverage;
 if ($pb){ $LR_PLATFORM = "PACBIO"; }
 # get sample and runs from https://genomes.cnag.cat/erga-stream/ena_runs/
 # get project from 
-die "first run:\n conda activate /software/assembly/conda/gfastats-1.3.6-3/\n" if system("gfastats");
-die "Mandatory arguments: -name -fasta -chr -cov -species -sample\n" if !($name && $assembly_fasta && $coverage &&  $species && $biosample);
+if (system("command -v gfastats >/dev/null 2>&1")){
+    die "gfastats not found. First run:\nconda activate $gfastats_env\n(or set -gfastats-env or \$GFASTATS_ENV if it is installed elsewhere)\n";
+}
 die "$mito_fasta doesn't exist" if $mito_fasta and ! -e $mito_fasta;
 die "$assembly_fasta doesn't exist" if $assembly_fasta and ! -e $assembly_fasta;
 #die "$chrlist doesn't exist" if $chrlist and ! -e $chrlist;
@@ -91,15 +113,16 @@ print STDERR "Finding study, runs and samples...\n";
 if ($given_assembly_project){
     $assembly_project = $given_assembly_project;
 }else{
-    $assembly_project = `curl -X 'GET'   'https://www.ebi.ac.uk/ena/portal/api/search?result=study&query=study_tree%28PRJEB61747%29&limit=0&includeMetagenomes=true'   -H 'accept: */*' | grep assembly | grep -v alternate | grep "$species" | cut -f 1 `;
+    $assembly_project = `curl -X 'GET'   'https://www.ebi.ac.uk/ena/portal/api/search?result=study&query=study_tree%28$umbrella%29&limit=0&includeMetagenomes=true'   -H 'accept: */*' | grep assembly | grep -v alternate | grep "$species" | cut -f 1 `;
     chomp $assembly_project;
 }
+print STDERR "WARNING: no assembly study for '$species' under $umbrella; give it with -project\n" if $assembly_project eq '';
 print "$assembly_project\n";
 $manifest{STUDY}=$assembly_project;
 if ($given_runs){
     $runstring = $given_runs;
 }else{
-    my $data_project = `curl -X 'GET'   'https://www.ebi.ac.uk/ena/portal/api/search?result=study&query=study_tree%28PRJEB61747%29&limit=0&includeMetagenomes=true'   -H 'accept: */*' | grep data | grep "$species" | cut -f 1 `;
+    my $data_project = `curl -X 'GET'   'https://www.ebi.ac.uk/ena/portal/api/search?result=study&query=study_tree%28$umbrella%29&limit=0&includeMetagenomes=true'   -H 'accept: */*' | grep data | grep "$species" | cut -f 1 `;
     chomp $data_project;
     print "$data_project\n";
 
@@ -165,11 +188,18 @@ if ($chrlist){
 die "$assembly_fasta cannot be named $name.asm.fa.gz\n" if $assembly_fasta eq "$name.asm.fa.gz";
 die "$chrlist cannot be named $name.asm.fa.gz\n" if $chrlist eq "$name.chromosome.list.txt";
 if ($mito_fasta){
-    `gzip -cdf $assembly_fasta $mito_fasta | gzip -c --fast  > $name.asm.fa.gz`;# if ! -e "$name.asm.fa.gz";
-    my $mt_name = `head -n 1 $mito_fasta | sed s'/>//'`;
-    chomp $mt_name; 
+    # The sequence name is the first word of the header; the description after it
+    # (e.g. "mitochondrion, complete genome, circular") must not reach the chromosome list.
+    my $mt_name = `gzip -cdf $mito_fasta | head -n 1`;
+    chomp $mt_name;
+    $mt_name =~ s/^>\s*//;
+    $mt_name =~ s/\s.*//;
+    die "no FASTA header found in $mito_fasta\n" if $mt_name eq '';
+    `( gzip -cdf $assembly_fasta; gzip -cdf $mito_fasta | sed '/^>/s/^> */>/; /^>/s/[[:space:]].*//' ) | gzip -c --fast  > $name.asm.fa.gz`;# if ! -e "$name.asm.fa.gz";
     print STDERR "Found mitogenome: $mt_name\n";
-    `echo -e  "$mt_name\tMT\tcircular-chromosome\tMitochondrion" >> $name.chromosome.list.txt`;
+    open CHRLIST, ">>", "$name.chromosome.list.txt" or die "couldn't write $name.chromosome.list.txt: $!\n";
+    print CHRLIST "$mt_name\tMT\tcircular-chromosome\tMitochondrion\n";
+    close CHRLIST;
 }else{
     `gzip -cdf $assembly_fasta | gzip -c --fast > $name.asm.fa.gz`;# if ! -e "$name.asm.fa.gz";
 }
@@ -208,9 +238,36 @@ sub print_manifest{
     close MANIFEST;
     `mkdir -p submit`;
     my $manifestfile = $mani->{ASSEMBLYNAME}.".assembly_manifest.txt";
-    print "Now check your manifest for errors, then run:\nconda activate /software/assembly/conda/JAVA/\n"; 
-    print "java -jar /software/assembly/src/webin-cli-validator/webin-cli-9.0.0.jar -context genome -userName WEBIN-1543 -password BGWSEi8y -manifest $manifestfile -centerName 'CNAG'   -outputDir submit -submit \n";
+    print "Now check your manifest for errors, then run:\nconda activate $java_env\n";
+    print STDERR "WARNING: $webin_cli not found; set -webin-cli or \$WEBIN_CLI_JAR\n" if ! -e $webin_cli;
+    # The password is never printed: the command reads it from the credentials file when it runs.
+    my $conf = webin_conf($webin);
+    my $user = webin_user($conf);
+    if (!$user){
+        print STDERR "WARNING: no username and password found in $conf (see -webin in the help); create it before submitting\n";
+        $user = 'Webin-XXXX';
+    }
+    print "WEBIN_PASSWORD=\"\$(awk '\$1==\"password:\"{print \$2}' '$conf')\" java -jar '$webin_cli' -context genome -userName $user -passwordEnv WEBIN_PASSWORD -manifest $manifestfile -centerName '$center'  -outputDir submit -submit \n";
 
+}
+
+# -webin NAME means ~/.ena/NAME.yaml; anything with a slash or ending in .yaml is a path
+sub webin_conf{
+    my $w = shift;
+    return $w if $w =~ m{/} || $w =~ /\.ya?ml$/;
+    return "$ENV{HOME}/.ena/$w.yaml";
+}
+
+# username in the credentials file, or '' unless both username and password are there
+sub webin_user{
+    my $conf = shift;
+    my %c = ();
+    open my $fh, "<", $conf or return '';
+    while (my $line = <$fh>){
+        $c{$1} = $2 if $line =~ /^(username|password):\s*(\S+)/;
+    }
+    close $fh;
+    return ($c{username} && $c{password}) ? $c{username} : '';
 }
 
 __END__
@@ -221,55 +278,68 @@ assembly_manifest.pl - Create an ENA assembly manifest file
 
 =head1 SYNOPSIS
 
-assembly_manifest.pl [options]
+assembly_manifest.pl -name I<name> -assembly I<fasta> -cov I<cov> -species I<species> -sample I<biosample> [options]
+
+Example:
+
+  assembly_manifest.pl -name rPsaAlg3.1 -assembly rPsaAlg3.1.fa.gz -MT rPsaAlg3_MT.fa \
+      -chr rPsaAlg3.1.chromosome.list.csv -cov 60 -species "Psammodromus algirus" \
+      -sample SAMEAXXXXXXX -project PRJEBXXXXX -runs ERRXXXXXXX,ERRXXXXXXX
 
 =head1 OPTIONS
 
-=head2 Required Options
+=head2 Required options
 
 =over 8
 
 =item B<-name> I<name>
 
-Assign assembly name, e.g. C<mHomSap1.1>.
+Assembly name, e.g. C<mHomSap1.1>. Also the prefix of the output files.
 
-=item B<-assembly> I<fasta.fa>
+=item B<-assembly>, B<-fasta>, B<-fa>, B<-f> I<fasta>
 
-Nuclear assembly FASTA file.
+Nuclear assembly FASTA file, plain or gzipped. It cannot be called I<name>.asm.fa.gz,
+which is the output.
 
 =item B<-cov> I<cov>
 
-Coverage (integer value) by unfiltered long reads.
+Coverage (integer) by unfiltered long reads.
 
-=item B<-species> I<binomial species>
+=item B<-species> I<"binomial species">
 
-Species name, e.g. C<Homo sapiens>.
-
-=item B<-project> I<assembly_project>
-
-Assembly project accession number
+Species name in quotes, e.g. C<"Homo sapiens">.
 
 =item B<-sample> I<biosample>
 
-Biosample accession corresponding to long reads.
+BioSample accession of the long reads.
 
 =back
 
-=head2 Optional Options
+=head2 Other options
 
 =over 8
 
-=item B<-chr> I<chrlist.txt>
+=item B<-chr> I<chromosome.list.csv>
 
-Chromosome list output by pretext-to-tpf.
+Chromosome list written by pretext-to-tpf. Without it the manifest has no
+CHROMOSOME_LIST, so give it whenever you use B<-MT>.
 
-=item B<-help>, B<-?>
+=item B<-MT>, B<-mito>, B<-mt>, B<-m> I<mito.fa>
 
-Show a brief help message and exit.
+Mitogenome FASTA file, plain or gzipped, with one circular sequence. The first word
+of its header is the sequence name; the rest of the header is dropped.
 
-=item B<-MT> I<mito.fa>
+=item B<-project> I<accession>
 
-Mitogenome assembly FASTA file.
+Assembly study. Default: looked up by species under the umbrella (B<-umbrella>).
+
+=item B<-runs> I<accessions>
+
+Run accessions, comma-separated. Default: looked up by species under the umbrella.
+
+=item B<-hifi>, B<-pb>, B<-pacbio>
+
+The assembly is based on PacBio HiFi reads. Default: Nanopore.
 
 =item B<-assembler> I<programs>
 
@@ -279,21 +349,61 @@ List of assembly programs. Default: C<HIFIASM, YAHS>.
 
 Hi-C protocol. Default: C<Omni-C>.
 
+=item B<-help>, B<-h>, B<-?>
 
-=item B<-runs> I<run accessions>
+Show this help and exit.
 
-Run accessions (comma-separated list).
+=back
 
-=item B<-hifi>, B<-pb>, B<-pacbio>
+=head2 Site options
 
-Set if submitting a PacBio-based assembly.
+The defaults are for the CNAG assembly team. Other groups can give these options, or
+set the environment variables once, for instance in F<~/.bashrc>. An option wins over
+its variable.
+
+=over 8
+
+=item B<-webin> I<NAME or file>, $WEBIN_ACCOUNT
+
+ENA Webin credentials used in the printed submission command: C<NAME> stands for
+F<~/.ena/NAME.yaml>, or give the path of a file. Default: C<CNAG>. The file has two
+lines, without quotes, and should be readable only by you (C<chmod 600>):
+
+  username: Webin-XXXX
+  password: ...
+
+=item B<-center> I<name>, $WEBIN_CENTER
+
+Centre name of the submission. Default: C<CNAG>.
+
+=item B<-umbrella> I<accession>, $ENA_UMBRELLA
+
+Umbrella project searched for the study and the runs. Default: C<PRJEB61747>.
+
+=item B<-software> I<directory>, $ASSEMBLY_SOFTWARE
+
+Software directory that the next three defaults start from. Default:
+F</home/groups/assembly/software>.
+
+=item B<-gfastats-env> I<conda environment>, $GFASTATS_ENV
+
+Path or name. Default: F<conda/gfastats-1.3.6-3> in the software directory. Only shown
+when gfastats is not on the PATH.
+
+=item B<-java-env> I<conda environment>, $JAVA_ENV
+
+Path or name. Default: F<conda/JAVA> in the software directory.
+
+=item B<-webin-cli> I<jar>, $WEBIN_CLI_JAR
+
+Default: F<src/webin-cli-validator/webin-cli-9.0.0.jar> in the software directory.
 
 =back
 
 =head1 DESCRIPTION
 
-B<assembly_manifest.pl> creates an assembly manifest file for submission to the ENA.
-It validates and formats metadata describing the assembly, sequencing data,
-and experimental details.
+B<assembly_manifest.pl> writes the manifest and the files it names (FASTA, chromosome
+list, unlocalised list) for submitting an assembly to the ENA, and prints the
+webin-cli command to submit it. It submits nothing itself. Needs gfastats on the PATH.
 
 =cut
