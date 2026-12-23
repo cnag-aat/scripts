@@ -1,11 +1,12 @@
 #!/bin/sh
 # Assign input arguments to variables
-# Sample command line: ./run_hifiasm_ont.sh hifiasm marathon_assembly \
+# Sample command line: ./run_hifiasm_ont.sh hifiasm research_long \
 # /scratch_isilon/groups/assembly/data/projects/BGE/qqOdiTrog/assembly/s02.1_p01.1_Filtlong/ont.filtlong.fastq.gz \
 # 128 qqOdiTrog_hifiasm_ont /scratch_isilon/groups/assembly/data/projects/BGE/qqOdiTrog/asm2_hifiasm/s03.3_p02.1_hifiasm 24:00:00 qqOdiTrog
 
 PROGRAM=${1:-hifiasm}
-QUEUE=${2:-marathon_assembly}
+# SLURM partition: research_long has no time limit; research allows up to 12 h
+PARTITION=${2:-research_long}
 ONT=${3:-/scratch_isilon/groups/assembly/data/projects/BGE/qqOdiTrog/assembly/s02.1_p01.1_Filtlong/ont.filtlong.fastq.gz}
 THREADS_TOTAL=${4:-128}
 PREFIXOUT=${5:-qqOdiTrog_hifiasm_ont}
@@ -14,6 +15,9 @@ TIME_TOTAL=${7:-24:00:00}
 TOLID=${8:-qqOdiTrog}
 HIC1=${9:-}
 HIC2=${10:-}
+
+# The account is sa_assembly; other groups can set SBATCH_ACCOUNT, which sbatch
+# uses in place of the one in the job script
 
 # Software directory; other groups can set ASSEMBLY_SOFTWARE
 SOFTWARE=${ASSEMBLY_SOFTWARE:-/home/groups/assembly/software}
@@ -32,6 +36,7 @@ fi
 # Echo the variables to check their values
 echo "PROGRAM: $PROGRAM"
 echo "TOLID: $TOLID"
+echo "Partition: $PARTITION"
 echo "Threads: $THREADS_TOTAL"
 echo "Time: $TIME_TOTAL"
 
@@ -41,8 +46,8 @@ TEMP_SLURM_SCRIPT="$INPUTDIR/${PROGRAM}_${THREADS_TOTAL}_$(date +%s).slurm"
 cat << EOF > $TEMP_SLURM_SCRIPT
 #!/bin/bash
 #SBATCH --job-name=${PROGRAM}.${TOLID}.${THREADS_TOTAL}
-#SBATCH --qos=$QUEUE
-#SBATCH --partition=general
+#SBATCH --account=sa_assembly
+#SBATCH --partition=$PARTITION
 #SBATCH --requeue
 #SBATCH --output=${PROGRAM}.${TOLID}.${THREADS_TOTAL}.%j.out
 #SBATCH --error=${PROGRAM}.${TOLID}.${THREADS_TOTAL}.%j.err
