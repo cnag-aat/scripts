@@ -15,6 +15,9 @@ TOLID=${8:-qqOdiTrog}
 HIC1=${9:-}
 HIC2=${10:-}
 
+# Software directory; other groups can set ASSEMBLY_SOFTWARE
+SOFTWARE=${ASSEMBLY_SOFTWARE:-/home/groups/assembly/software}
+
 # Check if READ1 file exists
 if [ -n "$HIC1" ] && [ ! -f "$HIC1" ]; then
   HIC1=""
@@ -52,7 +55,7 @@ cat << EOF > $TEMP_SLURM_SCRIPT
 
 source ~/.bashrc;
 
-conda activate /software/assembly/conda/hifiasm0.24.0-r702/
+conda activate $SOFTWARE/conda/hifiasm0.24.0-r702/
 
 #3. Run with HiC Phasing
 

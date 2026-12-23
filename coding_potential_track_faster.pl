@@ -1,7 +1,7 @@
 #!/usr/bin/env perl
 use strict;
 use Getopt::Long;
-# conda activate /software/assembly/conda/perl-bioperl-1.7.8
+# conda activate /home/groups/assembly/software/conda/perl-bioperl-1.7.8
 #use lib "/project/devel/aateam/perlmods";
 use lib "/scratch_isilon/groups/assembly/talioto/myperlmods";
 use Bio::Seq;
