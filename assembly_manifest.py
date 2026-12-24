@@ -329,7 +329,7 @@ def main():
     out = GzipOut(fasta)
     lengths, min_gap = copy_fasta(a.assembly, out)
     nuclear = sum(lengths.values())
-    chrom_rows = [(n, c, "chromosome") for n, c in placed]
+    chrom_rows = [(n, c, "Linear-Chromosome") for n, c in placed]
     if a.mito:
         mito, _ = copy_fasta(a.mito, out)
         if len(mito) != 1:
@@ -338,7 +338,7 @@ def main():
         if mt in lengths or any(c == "MT" for _, c in placed):
             die("the assembly already has a mitogenome or a sequence called " + mt)
         lengths.update(mito)
-        chrom_rows.append((mt, "MT", "circular-chromosome", "Mitochondrion"))
+        chrom_rows.append((mt, "MT", "Circular-Chromosome", "Mitochondrion"))
     out.close()
     m["FASTA"] = os.path.basename(fasta)
     if min_gap:
