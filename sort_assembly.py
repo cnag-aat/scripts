@@ -8,7 +8,8 @@ right after their parent (SUPER_1, SUPER_1_unloc_1, SUPER_1_unloc_2, SUPER_2,
 then the mitochondrial genome (matched by name pattern); then unplaced
 scaffolds, sorted longest-to-shortest and renamed unplaced_0001, ... with a
 lookup table recording the rename. Also emits an ENA-format chromosome list
-file for the assembled chromosomes.
+file for the assembled chromosomes (Linear-Chromosome; mitogenome
+Circular-Chromosome). Text after the sequence name in the headers is dropped.
 
 The FASTA is memory-mapped and records are relocated by byte range rather
 than parsed into Biopython-style objects, so multi-gigabyte assemblies sort
@@ -183,13 +184,10 @@ def main():
         out_fasta = f"{args.out_prefix}.sorted.fa"
         with open(out_fasta, "wb") as out:
             for out_name, rec in ordered:
-                _, header_start, seq_start, seq_end, _ = rec
-                orig_id = rec[0]
-                if out_name == orig_id:
-                    out.write(mm[header_start:seq_end])
-                else:
-                    out.write(b">" + out_name.encode("ascii") + b"\n")
-                    out.write(mm[seq_start:seq_end])
+                _, _, seq_start, seq_end, _ = rec
+                # only the name: descriptions must not reach the sorted FASTA
+                out.write(b">" + out_name.encode("ascii") + b"\n")
+                out.write(mm[seq_start:seq_end])
 
         mm.close()
 
@@ -202,16 +200,16 @@ def main():
     for key, rec in autosomes:
         if key[-1] != 0:
             continue  # unlocalised scaffold, not a chromosome-level sequence
-        chrom_rows.append((rec[0], str(key[0]), "chromosome", ""))
+        chrom_rows.append((rec[0], str(key[0]), "Linear-Chromosome", ""))
     for key, rec in sexes:
         if key[-1] != 0:
             continue
         m = sex_re.match(rec[0])
-        chrom_rows.append((rec[0], m.group("sex").upper(), "chromosome", ""))
+        chrom_rows.append((rec[0], m.group("sex").upper(), "Linear-Chromosome", ""))
     for key, rec in mitos:
         if key[-1] != 0:
             continue
-        chrom_rows.append((rec[0], "MT", "chromosome", "Mitochondrion"))
+        chrom_rows.append((rec[0], "MT", "Circular-Chromosome", "Mitochondrion"))
 
     with open(f"{args.out_prefix}.chromosome_list.tsv", "w") as f:
         for object_name, chrom_name, chrom_type, location in chrom_rows:

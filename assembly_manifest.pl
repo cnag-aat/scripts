@@ -179,11 +179,11 @@ chomp $mingap;
 $manifest{MINGAPLENGTH}=$mingap;
 
 # 2. Create the qqGluDors1.3.chromosome.list.txt.gz: 
-# grep -v unloc qqGluDors1.3.chromosome.list.csv | sed 's/,/\t/g' | sed 's/yes/chromosome/' > qqGluDors1.3.chromosome.list.txt 
-# echo -e  "qqGluDors_MT\tMT\tcircular-chromosome\tMitochondrion" >> qqGluDors1.3.chromosome.list.txt 
+# grep -v unloc qqGluDors1.3.chromosome.list.csv | sed 's/,/\t/g' | sed 's/yes/Linear-Chromosome/' > qqGluDors1.3.chromosome.list.txt 
+# echo -e  "qqGluDors_MT\tMT\tCircular-Chromosome\tMitochondrion" >> qqGluDors1.3.chromosome.list.txt 
 # gzip qqGluDors1.3.chromosome.list.txt 
 if ($chrlist){
-    `grep -v unloc $chrlist | sed 's/,/\t/g' | sed 's/yes/chromosome/' > $name.chromosome.list.txt`;
+    `grep -v unloc $chrlist | sed 's/,/\t/g' | sed 's/yes/Linear-Chromosome/' > $name.chromosome.list.txt`;
 }
 die "$assembly_fasta cannot be named $name.asm.fa.gz\n" if $assembly_fasta eq "$name.asm.fa.gz";
 die "$chrlist cannot be named $name.asm.fa.gz\n" if $chrlist eq "$name.chromosome.list.txt";
@@ -195,13 +195,13 @@ if ($mito_fasta){
     $mt_name =~ s/^>\s*//;
     $mt_name =~ s/\s.*//;
     die "no FASTA header found in $mito_fasta\n" if $mt_name eq '';
-    `( gzip -cdf $assembly_fasta; gzip -cdf $mito_fasta | sed '/^>/s/^> */>/; /^>/s/[[:space:]].*//' ) | gzip -c --fast  > $name.asm.fa.gz`;# if ! -e "$name.asm.fa.gz";
+    `( gzip -cdf $assembly_fasta; gzip -cdf $mito_fasta ) | sed '/^>/s/^> */>/; /^>/s/[[:space:]].*//' | gzip -c --fast  > $name.asm.fa.gz`;# if ! -e "$name.asm.fa.gz";
     print STDERR "Found mitogenome: $mt_name\n";
     open CHRLIST, ">>", "$name.chromosome.list.txt" or die "couldn't write $name.chromosome.list.txt: $!\n";
-    print CHRLIST "$mt_name\tMT\tcircular-chromosome\tMitochondrion\n";
+    print CHRLIST "$mt_name\tMT\tCircular-Chromosome\tMitochondrion\n";
     close CHRLIST;
 }else{
-    `gzip -cdf $assembly_fasta | gzip -c --fast > $name.asm.fa.gz`;# if ! -e "$name.asm.fa.gz";
+    `gzip -cdf $assembly_fasta | sed '/^>/s/^> */>/; /^>/s/[[:space:]].*//' | gzip -c --fast > $name.asm.fa.gz`;# if ! -e "$name.asm.fa.gz";
 }
 $manifest{FASTA} = "$name.asm.fa.gz";
 
