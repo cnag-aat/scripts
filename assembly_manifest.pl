@@ -47,10 +47,10 @@ my $man = 0;
 my $help = 0;
 
 # Site settings: option > environment variable > default (CNAG assembly team)
-my $software     = $ENV{ASSEMBLY_SOFTWARE} // '/home/groups/assembly/software';
-my $gfastats_env = $ENV{GFASTATS_ENV};     # default: <software>/conda/gfastats-1.3.6-3
+my $software     = $ENV{ASSEMBLY_SOFTWARE} // '/groups/assembly/software';
+my $gfastats_env = $ENV{GFASTATS_ENV};     # default: <software>/conda/gfastats-1.3.11
 my $java_env     = $ENV{JAVA_ENV};         # default: <software>/conda/JAVA
-my $webin_cli    = $ENV{WEBIN_CLI_JAR};    # default: <software>/src/webin-cli-validator/webin-cli-9.0.0.jar
+my $webin_cli    = $ENV{WEBIN_CLI_JAR};    # default: <software>/src/Webin-Cli/webin-cli-11.0.0.jar
 my $webin        = $ENV{WEBIN_ACCOUNT} // 'CNAG';
 my $center       = $ENV{WEBIN_CENTER}  // 'CNAG';
 my $umbrella     = $ENV{ENA_UMBRELLA}  // 'PRJEB61747';
@@ -81,9 +81,9 @@ GetOptions(
 
 pod2usage(-exitval => 0, -verbose => 1) if $help;
 $software =~ s{/+$}{};
-$gfastats_env //= "$software/conda/gfastats-1.3.6-3";
+$gfastats_env //= "$software/conda/gfastats-1.3.11";
 $java_env     //= "$software/conda/JAVA";
-$webin_cli    //= "$software/src/webin-cli-validator/webin-cli-9.0.0.jar";
+$webin_cli    //= "$software/src/Webin-Cli/webin-cli-11.0.0.jar";
 my @missing = grep { defined } (
     $name           ? undef : '-name',
     $assembly_fasta ? undef : '-assembly',
@@ -383,11 +383,11 @@ Umbrella project searched for the study and the runs. Default: C<PRJEB61747>.
 =item B<-software> I<directory>, $ASSEMBLY_SOFTWARE
 
 Software directory that the next three defaults start from. Default:
-F</home/groups/assembly/software>.
+F</groups/assembly/software>.
 
 =item B<-gfastats-env> I<conda environment>, $GFASTATS_ENV
 
-Path or name. Default: F<conda/gfastats-1.3.6-3> in the software directory. Only shown
+Path or name. Default: F<conda/gfastats-1.3.11> in the software directory. Only shown
 when gfastats is not on the PATH.
 
 =item B<-java-env> I<conda environment>, $JAVA_ENV
@@ -396,7 +396,7 @@ Path or name. Default: F<conda/JAVA> in the software directory.
 
 =item B<-webin-cli> I<jar>, $WEBIN_CLI_JAR
 
-Default: F<src/webin-cli-validator/webin-cli-9.0.0.jar> in the software directory.
+Default: F<src/Webin-Cli/webin-cli-11.0.0.jar> in the software directory.
 
 =back
 
